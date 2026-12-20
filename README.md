@@ -1,89 +1,95 @@
 # Talo
 
-Ứng dụng chat thời gian thực, tối giản và riêng tư — xây dựng bằng Expo (React Native) + Supabase, chạy trên Android, iOS và Web.
+Real-time chat for Android, iOS and the web, built from a single Expo (React Native) codebase with Supabase as the backend.
 
-## Tính năng chính
+**[Live demo](https://tl-chatting.vercel.app)** · [Tiếng Việt](README.vi.md)
 
-- 💬 **Nhắn tin thời gian thực** — chat 1-1 và nhóm, typing indicator, trạng thái online, read receipts
-- 🖼️ **Media** — gửi ảnh/file, album media theo phòng, xem ảnh toàn màn hình
-- 📌 **Tiện ích tin nhắn** — ghim, lưu tin nhắn, trả lời, reaction, sửa/xóa, thu hồi gửi, hẹn giờ gửi
-- 📊 **Bình chọn (poll)** trong phòng chat
-- 🔔 **Thông báo đẩy** (Android) qua Expo Notifications + Supabase Edge Function
-- 🔒 **Quyền riêng tư** — ẩn last seen/online, kiểm soát read receipt, chặn người dùng, khóa ứng dụng bằng sinh trắc học
-- 🌐 **Đa ngôn ngữ** — Tiếng Việt & English (i18next)
-- 🌓 **Light/Dark mode** tự động theo hệ thống
+Talo is a personal project. It covers the parts of a messenger that are hard to get right: live sync, calls, push notifications and privacy rules enforced in the database.
+
+## Features
+
+- **Messaging:** one-to-one and group chat, replies, mentions, reactions, polls, image albums
+- **Message control:** edit, recall, 8-second undo send, pin, save, scheduled sending
+- **Live status:** typing indicators, online presence, read receipts, unread counts
+- **Calls:** one-to-one voice and video over WebRTC, with a TURN relay fallback
+- **Push notifications:** Android through Expo, and web push in the browser
+- **Search:** messages, images, files and links across all rooms
+- **Privacy:** blocking, reporting, visibility settings, and a PIN or biometric app lock on mobile
+- **Interface:** English and Vietnamese, light and dark themes
 
 ## Tech stack
 
-| Layer | Công nghệ |
-|-------|-----------|
-| Framework | Expo SDK 56 · React Native 0.85 (New Architecture, Hermes) |
-| Ngôn ngữ | TypeScript (strict) |
-| Điều hướng | Expo Router (file-based routing) |
-| State | Zustand v5 |
-| Styling | NativeWind v4 (TailwindCSS 3.x) |
-| Backend | Supabase (PostgreSQL · Auth · Realtime · Storage · Edge Functions) |
-| Khác | expo-image · @shopify/flash-list · react-native-reanimated v4 · i18next |
+| Layer | Technology |
+|---|---|
+| App | Expo SDK 56, React Native 0.85, TypeScript (strict) |
+| Navigation | Expo Router |
+| State | Zustand |
+| Styling | NativeWind (Tailwind CSS) |
+| Backend | Supabase: PostgreSQL, Auth, Realtime, Storage, Edge Functions |
+| Calls | WebRTC, Cloudflare TURN |
+| Hosting | Vercel (web), EAS Build (Android) |
 
-## Bắt đầu nhanh
+## How it works
+
+```
+Screen → Hook → Store / Service → Supabase
+```
+
+- **Access rules live in PostgreSQL.** Clients only hold the public key. Row Level Security decides what each user can read or write.
+- **Calls are peer to peer.** Supabase Realtime carries only the signalling. Audio and video go directly between devices, or through TURN when a direct connection fails.
+- **Scheduled messages run on the server.** A `pg_cron` job delivers them, so the sender's device can be offline.
+- **Reconnects fetch only what changed.** Incremental sync avoids reloading the whole conversation.
+
+## Getting started
+
+You need Node.js 18 or later and a free [Supabase](https://supabase.com) project.
 
 ```bash
+git clone https://github.com/bolobala247-dev/TL-chatting.git
+cd TL-chatting
 npm install
-npx expo start          # Dev server (nhấn a/i/w để mở Android/iOS/Web)
 ```
 
-Cần tạo file `.env.local` với thông tin Supabase trước khi chạy — xem hướng dẫn chi tiết tại [docs/SETUP.md](docs/SETUP.md).
+Create `.env.local` in the project root:
 
 ```bash
-EXPO_PUBLIC_SUPABASE_URL=...
-EXPO_PUBLIC_SUPABASE_ANON_KEY=...
+EXPO_PUBLIC_SUPABASE_URL=your-project-url
+EXPO_PUBLIC_SUPABASE_ANON_KEY=your-anon-key
 ```
 
-## Scripts
+Apply the database migrations to your own Supabase project:
 
-| Lệnh | Mô tả |
-|------|-------|
-| `npm start` | Chạy dev server |
-| `npm run android` / `npm run ios` | Build & chạy native |
-| `npm run web` | Chạy bản web |
-| `npm run build` | Export web (deploy Vercel) |
-| `npm run build:android:preview` | EAS build Android (preview APK) |
-| `npm run build:android:prod` | EAS build Android (production) |
-| `npm run env:dev` / `npm run env:prod` | Chuyển môi trường Supabase dev/prod |
-
-## Cấu trúc thư mục
-
-```
-app/                    # Màn hình & layout (Expo Router)
-├── (auth)/             # Đăng nhập, đăng ký, quên mật khẩu
-├── (tabs)/             # Tin nhắn · Danh bạ · Cài đặt
-└── chat/[roomId].tsx   # Màn hình chat
-src/
-├── components/         # UI components (chat/, rooms/, ui/)
-├── hooks/              # useMessages, useRealtime, usePresence...
-├── services/           # Toàn bộ truy vấn Supabase
-├── stores/             # Zustand stores
-├── lib/                # Supabase client, constants
-├── i18n/ + locales/    # Đa ngôn ngữ vi/en
-└── types/              # Types sinh từ DB + domain aliases
-supabase/
-├── migrations/         # SQL migrations tuần tự (00001_...)
-└── functions/          # Edge Functions (push notification)
+```bash
+npx supabase login
+npx supabase link --project-ref your-project-ref
+npx supabase db push
 ```
 
-Luồng dữ liệu một chiều: **Screen → Hook → Store/Service → Supabase**. Chi tiết kiến trúc xem [AGENTS.md](AGENTS.md).
+Start the app:
 
-## Tài liệu
+```bash
+npx expo start
+```
 
-| Tài liệu | Nội dung |
-|----------|----------|
-| [docs/SETUP.md](docs/SETUP.md) | Hướng dẫn cài đặt & chạy dự án |
-| [docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md) | Design system (tokens, components, spacing) |
-| [docs/BRAND_GUIDELINE.md](docs/BRAND_GUIDELINE.md) | Brand guideline Talo |
-| [docs/DATABASE_CHANGES.md](docs/DATABASE_CHANGES.md) | Thiết kế schema các tính năng nhắn tin |
-| [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md) | Thiết kế & threat model tính năng quyền riêng tư |
-| [docs/reports/](docs/reports/) | Các báo cáo audit/phân tích một lần |
-| [AGENTS.md](AGENTS.md) | Quy tắc dự án cho AI agents |
+Press `w` for web, `a` for Android or `i` for iOS. Calls on mobile use native modules, so they need a development build (`npm run android` or `npm run ios`) instead of Expo Go.
+
+Push notifications and the TURN relay need extra keys. See [web push setup](supabase/WEB_PUSH_SETUP.md) and [Android push setup](supabase/ANDROID_PUSH_SETUP.txt) (in Vietnamese).
+
+## Project structure
+
+```
+app/                  Screens and layouts (Expo Router)
+src/components/       UI components
+src/hooks/            Realtime, messages, presence, calls
+src/services/         All Supabase access
+src/stores/           Zustand stores
+supabase/migrations/  SQL schema, RLS policies and functions
+supabase/functions/   Edge Functions for push and TURN credentials
+```
+
+## Status
+
+Working demo, under active development. An offline message queue and on-device search are in the codebase behind feature flags and are turned off by default. Automated tests and crash reporting are still to come.
 
 ## License
 
