@@ -61,6 +61,7 @@ export interface MessageRepository {
     around: string,
     radius: number
   ): Promise<MessageWithMeta[]>;
+  hasUnsent(roomId: string): Promise<boolean>;
   deleteById(messageId: string): Promise<void>;
   deleteByRoom(roomId: string): Promise<void>;
   /** Keep only the newest `keep` rows of a room (cache pruning). */

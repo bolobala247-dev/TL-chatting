@@ -23,13 +23,14 @@ interface AuthState {
   session: Session | null;
   user: User | null;
   profile: Profile | null;
+  accountVersion: number;
   initialized: boolean;
   loading: boolean;
 
   setSession: (session: Session | null) => void;
   setProfile: (profile: Profile | null) => void;
   setInitialized: (initialized: boolean) => void;
-  initialize: () => Promise<void>;
+  initialize: () => () => void;
   fetchProfile: () => Promise<void>;
   // Trả về true nếu có session ngay (auto-confirm email đang bật)
   signUp: (email: string, password: string, username: string) => Promise<boolean>;
@@ -39,72 +40,96 @@ interface AuthState {
   updatePassword: (newPassword: string) => Promise<void>;
 }
 
+let cleanup = Promise.resolve();
+let profileRequest = 0;
+
+export async function waitForAccountCleanup() {
+  await cleanup;
+}
+
 export const useAuthStore = create<AuthState>((set, get) => ({
   session: null,
   user: null,
   profile: null,
+  accountVersion: 0,
   initialized: false,
   loading: false,
 
-  setSession: (session) =>
-    set({ session, user: session?.user ?? null }),
+  setSession: (session) => {
+    const previous = get().user?.id;
+    const user = session?.user ?? null;
+    if (previous !== user?.id) {
+      profileRequest++;
+      if (previous) {
+        // Includes expired sessions and password recovery, not just the
+        // Settings button. Detach the old cache before rendering a new user.
+        useChatStore.getState().reset();
+        useRoomStore.getState().reset();
+        usePrivacyStore.getState().reset();
+        useJumpStore.getState().reset();
+        cleanup = Promise.all([cacheService.wipe(), mediaService.wipe(previous)]).then(() => {});
+      }
+      set({ session, user, profile: null, accountVersion: get().accountVersion + 1 });
+    } else {
+      set({ session, user });
+    }
+  },
 
   setProfile: (profile) => set({ profile }),
 
   setInitialized: (initialized) => set({ initialized }),
 
-  initialize: async () => {
-    try {
-      const {
-        data: { session },
-      } = await supabase.auth.getSession();
-      set({ session, user: session?.user ?? null });
-
-      if (session?.user) {
-        await get().fetchProfile();
-      }
-
-      // Push registration is handled by useNotifications/startPushTokenSync.
-      // Never await Supabase calls inside this callback (deadlock risk).
-      supabase.auth.onAuthStateChange((event, session) => {
-        set({ session, user: session?.user ?? null });
-        if (session?.user) {
-          setTimeout(() => {
-            void get().fetchProfile();
-          }, 0);
-        } else {
-          set({ profile: null });
-        }
-      });
-    } finally {
+  initialize: () => {
+    // Supabase emits INITIAL_SESSION after restoring local credentials.
+    // Don't block navigation on a profile request or fetch it twice at boot.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
+      get().setSession(session);
       set({ initialized: true });
-    }
+      if (!session || (event === "TOKEN_REFRESHED" && get().profile)) return;
+      clearTimeout(timer);
+      // Never await another Supabase request inside the auth callback.
+      timer = setTimeout(() => {
+        if (get().user?.id === session.user.id) {
+          void get().fetchProfile().catch((error) => console.error("[AuthStore.fetchProfile]", error));
+        }
+      }, 0);
+    });
+    return () => {
+      clearTimeout(timer);
+      subscription.unsubscribe();
+    };
   },
 
   fetchProfile: async () => {
     const user = get().user;
     if (!user) return;
 
+    const request = ++profileRequest;
     const { data } = await supabase
       .from("profiles")
       .select("*")
       .eq("id", user.id)
       .single();
 
-    if (data) {
+    if (data && request === profileRequest) {
       set({ profile: data });
 
       // An explicit choice on this device (e.g. the login-screen toggle)
       // wins over the profile and is synced up to it; the profile language
       // only applies when this device has no local choice yet.
       const localChoice = await getStoredLanguage();
+      if (request !== profileRequest) return;
       if (localChoice) {
         if (data.preferred_language !== localChoice) {
           try {
             await profileService.updateProfile(user.id, {
               preferred_language: localChoice,
             });
-            set({ profile: { ...data, preferred_language: localChoice } });
+            const profile = get().profile;
+            if (request === profileRequest && profile) {
+              set({ profile: { ...profile, preferred_language: localChoice } });
+            }
           } catch (error) {
             console.error("[AuthStore.fetchProfile] sync language", error);
           }
@@ -165,28 +190,14 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       console.error("[AuthStore.signOut] remove push registration", error);
     }
 
-    const { error } = await supabase.auth.signOut();
-    if (error) throw error;
-
-    // Clear per-account client state so the next user never sees stale data
-    useChatStore.getState().reset();
-    useRoomStore.getState().reset();
-    usePrivacyStore.getState().reset();
-    useJumpStore.getState().reset();
-    // Cached plaintext must not survive an account switch: close + delete
-    // the SQLite file, then reopen an empty one (cacheService never throws).
-    // First, best-effort drain the outbox (§8.3) so a logout doesn't silently
-    // discard unsent messages; bounded so a flaky network can't block sign-out.
+    // The outbox needs the current session to send, so drain before logout.
     await Promise.race([
       outboxService.resume(),
       new Promise<void>((resolve) => setTimeout(resolve, OUTBOX_LOGOUT_DRAIN_MS)),
     ]);
-    await cacheService.wipe();
-    // Media plane (Phase 7B §9): drop the on-disk staged/downloaded binaries too
-    // so cached plaintext media never survives an account switch. No-op when
-    // the pipeline was never used (dirs absent); never throws.
-    await mediaService.wipe();
-    set({ session: null, user: null, profile: null });
+    const { error } = await supabase.auth.signOut();
+    if (error) throw error;
+    await cleanup;
   },
 
   resetPassword: async (email) => {
@@ -209,13 +220,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       });
       if (error) throw error;
 
-      try {
-        await removeCurrentPushRegistration();
-      } catch (cleanupError) {
-        console.error("[AuthStore.updatePassword] remove push registration", cleanupError);
-      }
-      await supabase.auth.signOut();
-      set({ session: null, user: null, profile: null });
+      await get().signOut();
     } finally {
       set({ loading: false });
     }

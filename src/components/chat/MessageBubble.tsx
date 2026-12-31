@@ -249,7 +249,7 @@ export const MessageBubble = memo(function MessageBubble({
       className={`my-0.5 max-w-[80%] px-3 ${isMine ? "self-end" : "self-start"}`}
       style={bubbleMaxWidth != null ? { maxWidth: bubbleMaxWidth } : undefined}
       onLongPress={
-        isDeleted
+        isDeleted || isPending || isFailed || message.id.startsWith("temp-")
           ? undefined
           : () => {
               hapticImpact();
@@ -342,7 +342,7 @@ export const MessageBubble = memo(function MessageBubble({
                 isMine={isMine}
                 currentUserId={userId}
                 showViewVotes={showPollVoters}
-                onVote={(m, index) => onVote?.(m, index)}
+                onVote={(m, index) => { if (!isPending && !isFailed) onVote?.(m, index); }}
                 onViewVoters={(m) => onViewVoters?.(m)}
               />
             )}

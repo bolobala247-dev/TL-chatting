@@ -23,7 +23,7 @@ import type { MessageWithMeta } from "@/src/types";
  *
  * The single owner of the delta lanes: cursors, per-scope coalescing, bounded
  * retry, gap-overflow fallback, and the merge orchestration. It is the one
- * surface `useRealtime` / room-open / pull-to-refresh call to recover state
+ * surface `useRealtime` / room-open call to recover state
  * after a drop; the flag decides *inside* here (§10.4) so flag-off is
  * byte-identical to today's full-refetch behavior.
  *
@@ -115,7 +115,7 @@ function applyServerMessages(roomId: string, rows: MessageWithMeta[]): void {
   diag.observe("sync.delta.rows", rows.length);
 
   // Persist + advance cursor (idempotent upsert; tombstones ride along)
-  cacheService.saveMessages(rows);
+  cacheService.saveMessages(rows, { completeDelta: true });
 
   const chat = useChatStore.getState();
   const current = chat.messages[roomId];
@@ -129,8 +129,10 @@ function applyServerMessages(roomId: string, rows: MessageWithMeta[]): void {
   cacheService.pruneRoom(roomId, MAX_PERSISTED_PER_ROOM);
 }
 
-async function syncRoom(roomId: string): Promise<void> {
-  const legacyPageFetch = () => useChatStore.getState().fetchMessages(roomId);
+async function syncRoom(roomId: string, current: () => boolean): Promise<void> {
+  const legacyPageFetch = async () => {
+    if (current()) await useChatStore.getState().fetchMessages(roomId);
+  };
 
   // Flag off ⇒ exactly today's reconnect recovery (§10.4)
   if (!FEATURE_DELTA_SYNC) {
@@ -146,6 +148,7 @@ async function syncRoom(roomId: string): Promise<void> {
   const resident =
     (useChatStore.getState().messages[roomId] ?? []).length > 0;
   const since = (await cacheService.getSyncState(roomId))?.last_synced_at;
+  if (!current()) return;
   if (!resident || !since) {
     diag.count("sync.path", 1, { path: "cold-page-fetch" });
     await legacyPageFetch();
@@ -156,10 +159,10 @@ async function syncRoom(roomId: string): Promise<void> {
 
   const result = await withRetry(
     `room:${roomId}`,
-    () => messageService.getRoomMessagesSince(roomId, since, DELTA_SYNC_LIMIT),
+    async () => current() ? messageService.getRoomMessagesSince(roomId, since, DELTA_SYNC_LIMIT) : [],
     legacyPageFetch
   );
-  if (!result.ok) return; // retries exhausted → fallback already ran
+  if (!result.ok || !current()) return; // retries exhausted → fallback already ran
 
   const rows = result.value;
 
@@ -203,11 +206,13 @@ async function advanceRoomsCursor(): Promise<void> {
   }
 }
 
-async function syncRooms(): Promise<void> {
+async function syncRooms(current: () => boolean): Promise<void> {
   const userId = useAuthStore.getState().user?.id;
   if (!userId) return;
 
-  const legacyFullFetch = () => useRoomStore.getState().fetchRooms(userId);
+  const legacyFullFetch = async () => {
+    if (current()) await useRoomStore.getState().fetchRooms(userId);
+  };
 
   // Flag off ⇒ exactly today's foreground/reconnect resync (§10.4)
   if (!FEATURE_DELTA_SYNC) {
@@ -221,16 +226,16 @@ async function syncRooms(): Promise<void> {
   // No list cursor yet → full fetch, then seed the cursor from the list max.
   if (!since) {
     await legacyFullFetch();
-    await advanceRoomsCursor();
+    if (current() && !useRoomStore.getState().error) await advanceRoomsCursor();
     return;
   }
 
   const result = await withRetry(
     "rooms",
-    () => roomService.getRoomsDelta(userId, since),
+    async () => current() ? roomService.getRoomsDelta(userId, since) : [],
     legacyFullFetch
   );
-  if (!result.ok) return;
+  if (!result.ok || !current()) return;
 
   if (result.value.length === 0) return; // silent no-op
 
@@ -238,23 +243,26 @@ async function syncRooms(): Promise<void> {
   await advanceRoomsCursor();
 }
 
-async function doSync(scope: SyncScope): Promise<void> {
+async function doSync(scope: SyncScope, version: number): Promise<void> {
+  const current = () => useAuthStore.getState().accountVersion === version;
   if (scope === "rooms") {
-    await syncRooms();
+    await syncRooms(current);
     return;
   }
   const roomId = resolveRoomId(scope);
   if (!roomId) return; // 'active-room' with no room open → nothing to sync
-  await syncRoom(roomId);
+  await syncRoom(roomId, current);
 }
 
 export const syncService = {
   /**
-   * Recover a scope after a drop/foreground/room-open/pull-refresh. Coalesced
+   * Recover a scope after a drop/foreground/room-open. Coalesced
    * per scope; fire-and-forget from the UI (never awaited on the render path).
    */
   syncNow(scope: SyncScope): Promise<void> {
-    const key = scopeKey(scope);
+    const { user, accountVersion } = useAuthStore.getState();
+    if (!user) return Promise.resolve();
+    const key = `${accountVersion}:${scopeKey(scope)}`;
     const existing = inFlight.get(key);
     if (existing) {
       // Passive tap: a trigger that rode an in-flight pull instead of racing a
@@ -263,7 +271,7 @@ export const syncService = {
       return existing;
     }
     const started = Date.now();
-    const p = doSync(scope).finally(() => {
+    const p = doSync(scope, accountVersion).finally(() => {
       inFlight.delete(key);
       diag.gauge("sync.inflight", inFlight.size);
       diag.observe("sync.duration.ms", Date.now() - started, { scope: key });

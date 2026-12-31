@@ -1,0 +1,496 @@
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const { compileFunction } = require("node:vm");
+const ts = require("typescript");
+
+// Run the actual TypeScript stores with Zustand, replacing only their native
+// and network dependencies. No device, backend credentials or writes to disk.
+const compiled = new Map();
+function load(file, mocks = {}) {
+  if (!compiled.has(file)) {
+    const filename = `src/${file}.ts`;
+    const { outputText } = ts.transpileModule(readFileSync(filename, "utf8"), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    });
+    compiled.set(file, compileFunction(outputText, ["exports", "require"], { filename }));
+  }
+  const exports = {};
+  compiled.get(file)(exports, (id) => mocks[id] ?? require(id));
+  return exports;
+}
+
+const constants = load("lib/constants");
+const { mergeMessageWindow } = load("db/repositories/merge");
+const row = (id, day = 1) => ({
+  id, room_id: "room", created_at: new Date(2026, 0, day).toISOString(),
+});
+const room = (id) => ({ room_id: id, unread_count: 1, bookmarked_at: null });
+
+function stores() {
+  const pages = [];
+  const cacheService = {
+    getRooms: async () => [],
+    getRoomMessages: async () => [],
+    saveRooms() {}, saveMessages() {}, deleteMessage() {},
+    saveMessagePage: (_room, rows) => pages.push(rows),
+  };
+  const messageService = {};
+  const roomService = {};
+  const mocks = {
+    "expo-image": {},
+    "@/src/lib/constants": constants,
+    "@/src/services/cacheService": { cacheService },
+    "@/src/services/messageService": { messageService },
+    "@/src/services/roomService": { roomService },
+  };
+  const { useChatStore } = load("stores/chatStore", mocks);
+  const { useRoomStore } = load("stores/roomStore", mocks);
+  return { chat: useChatStore.getState, list: useRoomStore.getState,
+    pages, cacheService, messageService, roomService };
+}
+
+test("page refresh preserves a live insert, optimistic send and concurrent delete", async () => {
+  const { chat, pages, messageService } = stores();
+  const fetch = Promise.withResolvers();
+  messageService.getMessages = () => fetch.promise;
+  const pending = chat().fetchMessages("room");
+  chat().addMessage(row("live", 2));
+  chat().addOptimisticMessage(row("temp-local", 3));
+  chat().removeMessage("deleted", "room");
+  fetch.resolve([row("deleted"), row("existing")]);
+  await pending;
+  assert.deepEqual(chat().messages.room.map(m => m.id), ["temp-local", "live", "existing"]);
+  assert.deepEqual(pages[0].map(m => m.id), ["live", "existing"]);
+  chat().addMessage(row("real", 3));
+  chat().replaceOptimisticMessage("temp-local", row("real", 3));
+  assert.deepEqual(chat().messages.room.map(m => m.id), ["real", "live", "existing"]);
+});
+
+test("ACK before a slow empty snapshot stays visible and cached", async () => {
+  const { chat, pages, messageService } = stores();
+  chat().addOptimisticMessage(row("temp-1"));
+  messageService.getMessages = async () => [];
+  const pending = chat().fetchMessages("room");
+  chat().replaceOptimisticMessage("temp-1", row("real"));
+  await pending;
+  assert.deepEqual(chat().messages.room, [row("real")]);
+  assert.deepEqual(pages, [[row("real")]]);
+});
+
+test("old page and hydration cannot restore a previous account after reset", async () => {
+  const { chat, pages, messageService, cacheService } = stores();
+  const cached = Promise.withResolvers();
+  cacheService.getRoomMessages = () => cached.promise;
+  messageService.getMessages = async () => [row("old")];
+  const pending = chat().fetchMessages("room");
+  chat().reset();
+  cached.resolve([row("stale")]);
+  await pending;
+  assert.deepEqual(chat().messages, {});
+  assert.deepEqual(pages, []);
+});
+
+test("late cache does not resurrect a room after a successful empty refresh", async () => {
+  const { list, cacheService, roomService } = stores();
+  const cached = Promise.withResolvers();
+  cacheService.getRooms = () => cached.promise;
+  roomService.getUserRooms = async () => [];
+  await list().fetchRooms("me");
+  cached.resolve([room("gone")]);
+  await cached.promise;
+  assert.deepEqual(list().rooms, []);
+});
+
+test("only the newest room refresh can replace the list", async () => {
+  const { list, roomService } = stores();
+  const first = Promise.withResolvers();
+  roomService.getUserRooms = () => first.promise;
+  const pending = list().fetchRooms("me");
+  roomService.getUserRooms = async () => [room("new")];
+  await list().fetchRooms("me");
+  first.resolve([room("old")]);
+  await pending;
+  assert.deepEqual(list().rooms, [room("new")]);
+});
+
+test("late sender lookup and old read watermark do not regress the preview or badge", () => {
+  const { list } = stores();
+  list().applyRoomsDelta([room("room")]);
+  list().updateRoomLastMessage("room", "new", "A", row("new", 2).created_at, "text");
+  list().updateRoomLastMessage("room", "old", "B", row("old").created_at, "text");
+  list().clearUnread("room", row("old").created_at);
+  assert.equal(list().rooms[0].last_message_content, "new");
+  assert.equal(list().rooms[0].unread_count, 1);
+  list().clearUnread("room", row("new", 2).created_at);
+  assert.equal(list().rooms[0].unread_count, 0);
+});
+
+test("failed pin rolls back just the pin, not concurrent messages", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const { list, roomService } = stores();
+  list().applyRoomsDelta([room("room")]);
+  roomService.setRoomBookmark = async () => { throw new Error("offline"); };
+  const pending = list().toggleBookmark("room", "me");
+  list().incrementUnread("room");
+  await pending;
+  assert.deepEqual(list().rooms, [{ ...room("room"), unread_count: 2 }]);
+});
+
+test("reaction and vote removals replace local embeds, raw events preserve them", () => {
+  const local = { ...row("id"), message_reactions: [{ emoji: "👍" }], poll_votes: [{ option_index: 1 }] };
+  const remote = { ...row("id"), message_reactions: [], poll_votes: [] };
+  assert.deepEqual(mergeMessageWindow([local], [remote], 20), [remote]);
+  assert.deepEqual(mergeMessageWindow([local], [row("id")], 20), [local]);
+});
+
+test("drafts and queued failures stay separate across accounts, including after reload", () => {
+  const storage = new Map();
+  const mocks = { "@react-native-async-storage/async-storage": { __esModule: true, default: {
+    getItem: (key) => storage.get(key) ?? null,
+    setItem: (key, value) => storage.set(key, value),
+  } } };
+  const { useDraftStore, draftKey } = load("stores/draftStore", mocks);
+  const me = draftKey("me", "room");
+  const other = draftKey("other", "room");
+  const drafts = useDraftStore.getState();
+  drafts.setDraft("room", "legacy");
+  drafts.setDraft(me, "typing");
+  drafts.rememberFailed(me, "first");
+  drafts.rememberFailed(me, "second");
+  const reloaded = load("stores/draftStore", mocks).useDraftStore.getState;
+  assert.equal(reloaded().drafts[other], undefined);
+  assert.equal(reloaded().takeFailed(other), undefined);
+  assert.equal(reloaded().takeFailed(me), "first");
+  assert.equal(reloaded().takeFailed(me), "second");
+  assert.equal(reloaded().takeFailed(me), undefined);
+  assert.equal(reloaded().drafts[me].text, "typing");
+});
+
+test("an isolated realtime write cannot move the cursor past an offline gap", async () => {
+  const cursors = [];
+  const write = Promise.withResolvers();
+  const repositories = {
+    messages: { upsertMany: () => write.promise },
+    syncState: { set: async (_, patch) => cursors.push(patch.last_synced_at) },
+  };
+  const { cacheService } = load("services/cacheService", {
+    "@/src/services/databaseService": { databaseService: { repositories } },
+    "@/src/services/searchIndexer": { searchIndexer: { apply() {} } },
+    "@/src/db/repositories/merge": { mergeMessageWindow },
+    "@/src/lib/diagnostics": {},
+  });
+  cacheService.saveMessages([{ ...row("live"), updated_at: "2026-01-05" }]);
+  cacheService.saveMessages([{ ...row("gap"), updated_at: "2026-01-04" }], { completeDelta: true });
+  assert.deepEqual(cursors, []);
+  write.resolve();
+  await write.promise;
+  assert.deepEqual(cursors, ["2026-01-04"]);
+});
+
+test("one auth subscription restores the session without blocking on the profile and ignores stale results", async () => {
+  let notify;
+  let unsubscribed = 0;
+  let wipes = 0;
+  let resets = 0;
+  const pending = Promise.withResolvers();
+  const query = { select: () => query, eq: () => query, single: () => pending.promise };
+  const supabase = {
+    from: () => query,
+    auth: {
+      onAuthStateChange: (callback) => {
+        notify = callback;
+        return { data: { subscription: { unsubscribe() { unsubscribed++; } } } };
+      },
+    },
+  };
+  const store = { getState: () => ({ reset() { resets++; } }) };
+  const { useAuthStore } = load("stores/authStore", {
+    "expo-linking": {},
+    "@/src/lib/constants": constants,
+    "@/src/lib/supabase": { supabase },
+    "@/src/i18n": {},
+    "@/src/services/notificationService": {},
+    "@/src/services/profileService": {},
+    "@/src/services/cacheService": { cacheService: { async wipe() { wipes++; } } },
+    "@/src/services/outboxService": {},
+    "@/src/services/mediaService": { mediaService: { async wipe() {} } },
+    "@/src/stores/chatStore": { useChatStore: store },
+    "@/src/stores/roomStore": { useRoomStore: store },
+    "@/src/stores/privacyStore": { usePrivacyStore: store },
+    "@/src/stores/jumpStore": { useJumpStore: store },
+  });
+  const auth = useAuthStore.getState;
+  const stop = auth().initialize();
+  notify("INITIAL_SESSION", { user: { id: "A" } });
+  assert.equal(auth().initialized, true);
+  const request = auth().fetchProfile();
+  notify("TOKEN_REFRESHED", { user: { id: "A" } });
+  assert.equal(wipes, 0);
+  notify("SIGNED_OUT", null);
+  notify("SIGNED_IN", { user: { id: "B" } });
+  pending.resolve({ data: { id: "A" } });
+  await request;
+  assert.equal(auth().profile, null);
+  assert.equal(auth().user.id, "B");
+  assert.equal(wipes, 1);
+  assert.equal(resets, 4);
+  stop();
+  assert.equal(unsubscribed, 1);
+});
+
+test("a delayed room delta cannot enter the next account", async () => {
+  const auth = { user: { id: "A" }, accountVersion: 1 };
+  const delta = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const { list, chat, cacheService, roomService } = stores();
+  cacheService.getSyncState = async () => ({ last_synced_at: "2026-01-01" });
+  roomService.getRoomsDelta = () => {
+    started.resolve();
+    return delta.promise;
+  };
+  const { syncService } = load("services/syncService", {
+    "@/src/lib/constants": constants,
+    "@/src/lib/diagnostics": { diag: { count() {}, gauge() {}, observe() {} } },
+    "@/src/services/cacheService": { cacheService },
+    "@/src/services/roomService": { roomService },
+    "@/src/services/messageService": {},
+    "@/src/stores/authStore": { useAuthStore: { getState: () => auth } },
+    "@/src/stores/chatStore": { useChatStore: { getState: chat } },
+    "@/src/stores/roomStore": { useRoomStore: { getState: list } },
+  });
+  const sync = syncService.syncNow("rooms");
+  await started.promise;
+  auth.accountVersion++;
+  auth.user = { id: "B" };
+  delta.resolve([room("A-only")]);
+  await sync;
+  assert.deepEqual(list().rooms, []);
+});
+
+test("a failed fetch is distinct from an empty chat, retry preserves cached history", async () => {
+  const { chat, messageService } = stores();
+  messageService.getMessages = async () => { throw new Error("offline"); };
+  await chat().fetchMessages("room");
+  assert.equal(chat().failedPage.room, null);
+  assert.equal(chat().loadingByRoom.room, false);
+  chat().addMessage(row("latest", 2));
+  const cursor = row("latest", 2).created_at;
+  await chat().fetchMessages("room", cursor);
+  assert.equal(chat().failedPage.room, cursor);
+  messageService.getMessages = async () => [row("history")];
+  await chat().fetchMessages("room", chat().failedPage.room);
+  assert.equal(chat().failedPage.room, undefined);
+  assert.deepEqual(chat().messages.room.map(m => m.id), ["latest", "history"]);
+});
+
+test("a failed reply propagates to the composer and removes only its own placeholder", async () => {
+  const React = require("react");
+  const { renderToString } = require("react-dom/server");
+  const { chat, list, messageService } = stores();
+  const auth = { user: { id: "me" }, accountVersion: 1 };
+  const { useMessages } = load("hooks/useMessages", {
+    "expo-crypto": {},
+    "@/src/lib/constants": constants,
+    "@/src/services/messageService": { messageService },
+    "@/src/services/reactionService": {},
+    "@/src/services/pollService": {},
+    "@/src/services/roomService": {},
+    "@/src/services/syncService": {},
+    "@/src/services/outboxService": {},
+    "@/src/services/mediaService": {},
+    "@/src/services/cacheService": { cacheService: { canQueue: () => false } },
+    "@/src/stores/roomOpenStats": {},
+    "@/src/stores/authStore": { useAuthStore: Object.assign(select => select(auth), { getState: () => auth }) },
+    "@/src/stores/chatStore": { useChatStore: select => select(chat()) },
+    "@/src/stores/roomStore": { useRoomStore: select => select(list()) },
+    "./useRealtime": { useRealtimeMessages() {} },
+  });
+  let send;
+  function Composer() {
+    send = useMessages("room").sendMessage;
+    return null;
+  }
+  renderToString(React.createElement(Composer));
+  chat().addMessage(row("parent"));
+  const ack = Promise.withResolvers();
+  let payload;
+  messageService.sendMessage = (message) => {
+    payload = message;
+    return ack.promise;
+  };
+  const pending = send(" reply ", [], "parent");
+  assert.equal(payload.reply_to, "parent");
+  assert.equal(payload.content, "reply");
+  assert.equal(chat().messages.room[0].reply_to, "parent");
+  ack.reject(new Error("offline"));
+  await assert.rejects(pending, /offline/);
+  assert.deepEqual(chat().messages.room, [row("parent")]);
+});
+
+test("Wave 1: SQLite restart, page replacement, pruning, album handoff and ACK", async t => {
+  const { DatabaseSync } = require("node:sqlite");
+  const { mkdtempSync, unlinkSync, rmdirSync } = require("node:fs");
+  const dir = mkdtempSync(require("node:path").join(require("node:os").tmpdir(), "talo-"));
+  const path = dir + "/queue.db";
+  let sql = new DatabaseSync(path);
+  t.after(() => { sql.close(); unlinkSync(path); rmdirSync(dir); });
+  const db = {
+    execAsync: async q => sql.exec(q),
+    getFirstAsync: async (q, args = []) => sql.prepare(q).get(...args),
+    getAllAsync: async (q, args = []) => sql.prepare(q).all(...args),
+    runAsync: async (q, args = []) => sql.prepare(q).run(...args),
+    prepareAsync: async q => ({
+      executeAsync: async args => sql.prepare(q).run(...args),
+      finalizeAsync: async () => {},
+    }),
+    async withExclusiveTransactionAsync(fn) {
+      sql.exec("BEGIN EXCLUSIVE");
+      try { await fn(db); sql.exec("COMMIT"); }
+      catch (err) { sql.exec("ROLLBACK"); throw err; }
+    },
+  };
+  const migrations = load("db/migrations", { "@/src/lib/constants": constants });
+  const { createRepositories } = load("db/repositories/sqlite", { "../migrations": migrations });
+  await migrations.runMigrations(db);
+  const { messages, uploadQueue, outbox } = createRepositories(db);
+  const msg = { ...row("text"), sender_id: "me", content: "hello", type: "text",
+    reply_to: null, media_url: null, thread_id: null, deleted_at: null, deleted_by: null,
+    pinned_at: null, pinned_by: null, updated_at: null };
+  await outbox.enqueue(msg, msg.created_at);
+  await outbox.markFailed(msg.id, "offline", false);
+  const album = { ...msg, id: "album", type: "image", content: null };
+  const tasks = [0,1].map(position => ({
+    id: "task"+position, position, kind: "image", local_uri: "file:///photo"+position,
+    mime: "image/jpeg", bytes: 42, width: 1, height: 1, duration_ms: null, thumb: null,
+  }));
+  await uploadQueue.enqueueMessageWithUploads(album, tasks);
+  await uploadQueue.markUploading("task0");
+  await uploadQueue.markUploaded("task1", "path1", "https://example.org/1");
+  await messages.replaceNewestWindow("room", []);
+  await messages.pruneRoom("room", 0);
+  sql.close();
+  sql = new DatabaseSync(path);
+  await migrations.runMigrations(db);
+  assert.equal(await messages.hasUnsent("room"), true);
+  const rows = await messages.getPageByRoom("room", 1);
+  assert.deepEqual(rows.map(m => m.outbox_status), ["pending","failed"]);
+  await uploadQueue.revertUploadingToQueued();
+  assert.deepEqual((await uploadQueue.listActive()).map(task => task.id), ["task0"]);
+  assert.deepEqual(await uploadQueue.listCompletableMessageIds(), []);
+  await uploadQueue.markUploaded("task0", "path0", "https://example.org/0");
+  assert.deepEqual(await uploadQueue.listCompletableMessageIds(), ["album"]);
+  const attachments = (await uploadQueue.listForMessage("album")).map(task => ({ url: task.remote_url }));
+  await uploadQueue.completeMessage("album", attachments);
+  const queued = await outbox.listAll();
+  assert.equal(queued.length, 2);
+  assert.equal(queued[1].message.media_url, "https://example.org/0");
+  assert.equal(queued[1].message.attachments[1].url, "https://example.org/1");
+  await outbox.markSent("album", queued[1].message);
+  await outbox.remove("text");
+  assert.equal(await messages.hasUnsent("room"), false);
+  assert.deepEqual(await outbox.listAll(), []);
+  assert.deepEqual(await uploadQueue.listSentMessageIds(), ["album"]);
+});
+
+test("Wave 1: worker wake waits for commit, storage failure rolls back optimistic bubble", async () => {
+  const { chat, cacheService } = stores();
+  const commit = Promise.withResolvers();
+  cacheService.enqueueOutbox = () => commit.promise;
+  const pending = chat().enqueueOptimistic(row("local"));
+  assert.equal(chat().messages.room[0].outbox_status, "pending");
+  commit.reject(new Error("disk full"));
+  await assert.rejects(pending, /disk full/);
+  assert.deepEqual(chat().messages.room, []);
+});
+
+test("Wave 1: RPC retries keep their UUID and never replay another owner's row", async () => {
+  const msg = { ...row("stable"), sender_id: "me", type: "text", content: "hello", reply_to: "parent" };
+  const items = [msg, { ...msg, id: "foreign", sender_id: "other" }]
+    .map(message => ({ message, attempts: 0, state: "pending" }));
+  const calls = [];
+  const acknowledged = [];
+  const cacheService = {
+    listOutboxAll: async () => items,
+    markOutboxSent: async id => acknowledged.push(id),
+  };
+  const messageService = {
+    async sendMessageIdempotent(payload) {
+      calls.push(payload);
+      return { ...payload, sender_id: "me" };
+    },
+  };
+  const { outboxService } = load("services/outboxService", {
+    "@/src/lib/constants": { ...constants, FEATURE_OFFLINE_OUTBOX: true },
+    "@/src/services/databaseService": { databaseService: { isReady: true, ownerId: "me", repositories: {} } },
+    "@/src/services/cacheService": { cacheService },
+    "@/src/services/messageService": { messageService },
+    "@/src/stores/chatStore": { useChatStore: { getState: stores().chat } },
+    "@/src/lib/diagnostics": { diag: { gauge() {}, count() {}, observe() {} } },
+  });
+  await outboxService.resume();
+  await outboxService.resume();
+  assert.deepEqual(acknowledged, ["stable", "stable"]);
+  assert.deepEqual(calls.map(c => [c.id, c.reply_to]), [["stable", "parent"], ["stable", "parent"]]);
+});
+
+test("Wave 1: web bypasses media, native waits for both uploads before a single handoff", async () => {
+  const databaseService = { repositories: null, ownerId: null };
+  const tasks = [];
+  const completed = [];
+  const { chat } = stores();
+  const bucket = {
+    upload: async () => ({ error: null }),
+    getPublicUrl: path => ({ data: { publicUrl: "https://example.org/" + path } }),
+  };
+  const cacheService = {
+    enqueueUploads: async (_, batch) => tasks.push(...batch),
+    listActiveUploads: async () => tasks.filter(t => !t.remote_url),
+    listUploadsForMessage: async () => tasks,
+    markUploadUploading: async () => {},
+    markUploadUploaded: async (id, path, url) => {
+      tasks.find(t => t.id === id).remote_url = url;
+    },
+    getUploadCompletion: async () => ({
+      total: tasks.length, uploaded: tasks.filter(t => t.remote_url).length, failed: 0,
+    }),
+    completeUploadsForMessage: async (_, photos) => { completed.push(photos); return true; },
+  };
+  let wakes = 0;
+  const mocks = {
+    "expo-crypto": require("node:crypto"),
+    "expo-file-system": { File: class { async arrayBuffer() { return new ArrayBuffer(1); } } },
+    "expo-file-system/legacy": { documentDirectory: null },
+    "@/src/lib/constants": constants,
+    "@/src/lib/supabase": { supabase: { storage: { from: () => bucket } } },
+    "@/src/lib/diagnostics": { diag: { enabled: () => false, count() {}, observe() {}, gauge() {} } },
+    "@/src/lib/imagePipeline": { processImage: async (_, dir, i) => ({
+      uri: dir + i + ".jpg", mime: "image/jpeg", bytes: 1,
+    }) },
+    "@/src/services/cacheService": { cacheService },
+    "@/src/services/databaseService": { databaseService },
+    "@/src/services/outboxService": { outboxService: { poke() { wakes++; } } },
+    "@/src/stores/chatStore": { useChatStore: { getState: chat } },
+  };
+  assert.equal(load("services/mediaService", mocks).mediaService.isEnabled(), false);
+  mocks["expo-file-system/legacy"] = {
+    documentDirectory: "file:///docs/",
+    getInfoAsync: async () => ({ exists: true }),
+    makeDirectoryAsync: async () => {},
+  };
+  const { mediaService } = load("services/mediaService", mocks);
+  assert.equal(mediaService.isEnabled(), false);
+  databaseService.repositories = {};
+  databaseService.ownerId = "me";
+  assert.equal(mediaService.isEnabled(), true);
+  const album = { ...row("album"), sender_id: "me", outbox_status: "pending" };
+  chat().addOptimisticMessage(album);
+  await mediaService.enqueueMediaMessage(album, [{ kind: "image" }, { kind: "image" }]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(wakes, 1);
+  assert.equal(completed.length, 1);
+  assert.deepEqual(completed[0].map(a => a.url), [
+    "https://example.org/room/album/0.jpg", "https://example.org/room/album/1.jpg",
+  ]);
+  assert.equal(chat().uploadProgress.album, undefined);
+});

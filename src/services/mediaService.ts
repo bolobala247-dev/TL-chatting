@@ -1,3 +1,4 @@
+import { File } from "expo-file-system";
 import * as Crypto from "expo-crypto";
 // SDK 56: legacy subpath keeps the string-URI FS surface (documentDirectory,
 // copyAsync, uploadAsync…) used across the media plane.
@@ -75,8 +76,14 @@ const DOWNLOADS_ROOT = FileSystem.cacheDirectory
   ? `${FileSystem.cacheDirectory}media/downloads/`
   : null;
 
+function accountRoot(owner = databaseService.ownerId) {
+  return STAGING_ROOT && owner ? `${STAGING_ROOT}${encodeURIComponent(owner)}/` : null;
+}
+
 function stagingDir(messageId: string): string {
-  return `${STAGING_ROOT}${messageId}/`;
+  const root = accountRoot();
+  if (!root) throw new Error("No active media account");
+  return `${root}${messageId}/`;
 }
 
 function isEnabled(): boolean {
@@ -84,7 +91,7 @@ function isEnabled(): boolean {
     FEATURE_MEDIA_PIPELINE &&
     // Delivery rides the outbox — the media plane is meaningless without it
     FEATURE_OFFLINE_OUTBOX &&
-    STAGING_ROOT != null &&
+    accountRoot() != null &&
     // No durable queue (web / init failure) → legacy path (design M12)
     databaseService.repositories != null
   );
@@ -108,6 +115,7 @@ let timer: ReturnType<typeof setTimeout> | null = null;
 // can't run two COMPLETING txns concurrently (the txn itself is idempotent —
 // this only avoids the redundant work).
 const completing = new Set<string>();
+const staging = new Set<string>();
 
 // ---------------------------------------------------------------------------
 // Error classification (§10.1) — worker policy, not the repository's
@@ -141,9 +149,9 @@ function isPermanent(err: unknown): boolean {
 
   // HTTP status (storage REST / fetch wrappers): 403 policy, 413 too large,
   // 415 bad MIME → permanent; 408/429 → transient; 5xx → transient.
-  const status = e?.status ?? e?.statusCode;
+  const status = Number(e?.status ?? e?.statusCode);
   if (typeof status === "number") {
-    if (status === 408 || status === 429) return false;
+    if (status === 401 || status === 408 || status === 429) return false;
     if (status >= 400 && status < 500) return true;
     return false;
   }
@@ -211,8 +219,10 @@ async function uploadOne(
   if (task.kind === "image") {
     // Compressed images are small (≤ ~1 MB class) — the arrayBuffer path is
     // today's proven route with bounded RAM (§14).
-    const resp = await fetch(task.local_uri);
-    const buffer = await resp.arrayBuffer();
+    // Read the staged file directly. React Native fetch(file://...) is not
+    // consistently supported across platforms.
+    const buffer = await new File(task.local_uri).arrayBuffer();
+    if (!task.local_uri.startsWith(stagingDir(task.message_id))) throw permanentError("Account changed");
     const { error } = await supabase.storage
       .from(BUCKET)
       .upload(path, buffer, { contentType: task.mime, upsert: true });
@@ -280,7 +290,11 @@ async function maybeComplete(messageId: string, roomId: string): Promise<void> {
       messageId,
       attachments
     );
-    if (!ok) return;
+    if (!ok) {
+      await cacheService.markUploadFailed(tasks[0].id, "Album handoff failed");
+      useChatStore.getState().markMessageFailed(messageId);
+      return;
+    }
 
     // RAM swap: same id → expo-image transitions seamlessly; the staged file
     // stays on disk until SENT so there is zero visual gap (§8).
@@ -302,7 +316,8 @@ async function maybeComplete(messageId: string, roomId: string): Promise<void> {
 // ---------------------------------------------------------------------------
 
 async function runTask(task: UploadTask): Promise<void> {
-  if (inFlight.has(task.id)) return;
+  const repos = databaseService.repositories;
+  if (!repos || inFlight.has(task.id)) return;
   inFlight.add(task.id);
   diag.gauge("media.inflight", inFlight.size);
   try {
@@ -314,16 +329,18 @@ async function runTask(task: UploadTask): Promise<void> {
     if (!info.exists) throw permanentError("staged file missing");
 
     const startedAt = Date.now();
+    if (repos !== databaseService.repositories) return;
     const { path, url } = await uploadOne(task);
+    if (repos !== databaseService.repositories) return;
     diag.observe("media.upload_ms", Date.now() - startedAt, {
       kind: task.kind,
     });
 
     await cacheService.markUploadUploaded(task.id, path, url);
     await publishProgress(task.message_id);
-    await maybeComplete(task.message_id, task.room_id);
+
   } catch (err) {
-    await handleUploadError(task, err);
+    if (repos === databaseService.repositories) await handleUploadError(task, err);
   } finally {
     inFlight.delete(task.id);
     diag.gauge("media.inflight", inFlight.size);
@@ -387,6 +404,7 @@ async function handleUploadError(task: UploadTask, err: unknown): Promise<void> 
  */
 async function drainOnce(): Promise<number | null> {
   // Message ids parked mid-pass — their queued siblings must not upload.
+  const repos = databaseService.repositories;
   const parked = new Set<string>();
 
   for (;;) {
@@ -420,7 +438,8 @@ async function drainOnce(): Promise<number | null> {
     const runnable: UploadTask[] = [];
     for (const t of due) {
       if (runnable.length >= slots) break;
-      if (!parked.has(t.message_id)) {
+      if (parked.has(t.message_id)) continue;
+      {
         const c = await cacheService.getUploadCompletion(t.message_id);
         if (c.failed > 0) {
           parked.add(t.message_id);
@@ -431,7 +450,14 @@ async function drainOnce(): Promise<number | null> {
     }
     if (runnable.length === 0) continue;
 
+    if (!repos || repos !== databaseService.repositories) return null;
     await Promise.all(runnable.map(runTask));
+    if (repos !== databaseService.repositories) return null;
+    // Concurrent completions may both observe a partial album. Recheck
+    // once after all writes in this batch have settled.
+    for (const [id, room] of new Map(runnable.map(t => [t.message_id, t.room_id]))) {
+      await maybeComplete(id, room);
+    }
   }
 }
 
@@ -543,16 +569,21 @@ async function sweepSent(): Promise<void> {
 // left behind after a sweep raced a crash. Queue rows are the ownership index.
 async function sweepOrphanDirs(): Promise<void> {
   if (STAGING_ROOT == null) return;
+  const root = accountRoot();
+  if (!root) return;
   let entries: string[];
   try {
-    entries = await FileSystem.readDirectoryAsync(STAGING_ROOT);
+    entries = await FileSystem.readDirectoryAsync(root);
   } catch {
     return; // staging root doesn't exist yet
   }
   let swept = 0;
   for (const entry of entries) {
-    const tasks = await cacheService.listUploadsForMessage(entry);
-    if (tasks.length > 0) continue;
+    const repos = databaseService.repositories;
+    if (!repos || staging.has(entry) || root !== accountRoot()) continue;
+    // A read error must never be interpreted as proof of an orphan.
+    const tasks = await repos.uploadQueue.listForMessage(entry).catch(() => null);
+    if (!tasks || tasks.length || staging.has(entry) || repos !== databaseService.repositories) continue;
     await removeStagingDir(entry);
     swept += 1;
   }
@@ -583,6 +614,7 @@ export const mediaService = {
     if (!isEnabled() || sources.length === 0) {
       throw new Error("media pipeline unavailable");
     }
+    staging.add(message.id);
     const dir = stagingDir(message.id);
     try {
       await FileSystem.makeDirectoryAsync(dir, { intermediates: true });
@@ -654,6 +686,8 @@ export const mediaService = {
       // Nothing durable may survive a failed authoring: best-effort unstage.
       await removeStagingDir(message.id);
       throw err;
+    } finally {
+      staging.delete(message.id);
     }
   },
 
@@ -709,7 +743,10 @@ export const mediaService = {
   async retryMedia(message: MessageWithMeta): Promise<boolean> {
     if (!isEnabled()) return false;
     const c = await cacheService.getUploadCompletion(message.id);
-    if (c.total === 0) return false; // no media plane involvement
+    if (c.total === 0) {
+      // A failed queue read must not hand a local URI to the delivery RPC.
+      return !!message.media_url && !/^https?:\/\//i.test(message.media_url);
+    }
     if (c.failed === 0 && c.uploaded === c.total) {
       // Fully uploaded ⇒ already handed off; the failure is delivery-plane —
       // 5A's retry (re-enqueue) owns it.
@@ -763,8 +800,8 @@ export const mediaService = {
    * drain-then-wipe by two deleteAsync calls). Best-effort, never throws; a
    * no-op for accounts that never used the pipeline (the dirs are absent).
    */
-  async wipe(): Promise<void> {
-    const dirs = [STAGING_ROOT, DOWNLOADS_ROOT].filter(
+  async wipe(owner: string): Promise<void> {
+    const dirs = [accountRoot(owner), DOWNLOADS_ROOT].filter(
       (d): d is string => d != null
     );
     for (const dir of dirs) {

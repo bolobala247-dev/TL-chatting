@@ -27,7 +27,7 @@ import { useRoomStore } from "@/src/stores/roomStore";
 import { useVoiceCallStore } from "@/src/stores/voiceCallStore";
 import { VOICE_CALL_SUPPORTED } from "@/src/lib/voiceCall";
 import { FEATURE_VIDEO_CALLS } from "@/src/lib/constants";
-import { useDraftStore } from "@/src/stores/draftStore";
+import { draftKey, useDraftStore } from "@/src/stores/draftStore";
 import { usePrivacyStore } from "@/src/stores/privacyStore";
 import { usePresenceStore } from "@/src/stores/presenceStore";
 import { prefetchService } from "@/src/services/prefetchService";
@@ -130,6 +130,8 @@ export default function ChatScreen() {
     messages,
     loading,
     hasMore,
+    loadFailed,
+    retryLoad,
     sendMessage,
     sendAlbum,
     sendPoll,
@@ -165,10 +167,17 @@ export default function ChatScreen() {
   const [room, setRoom] = useState<Room | null>(null);
   useEffect(() => {
     if (!roomId) return;
+    let disposed = false;
+    setRoom(null);
     roomService
       .getRoom(roomId)
-      .then(setRoom)
+      .then((result) => {
+        if (!disposed) setRoom(result);
+      })
       .catch((err) => console.error("[ChatScreen] getRoom", err));
+    return () => {
+      disposed = true;
+    };
   }, [roomId]);
 
   const participantCount = participants.length;
@@ -224,6 +233,9 @@ export default function ChatScreen() {
   // Composer text lives here so drafts can persist per room
   const [inputText, setInputText] = useState("");
   const inputTextRef = useRef("");
+  const key = user && roomId ? draftKey(user.id, roomId) : null;
+  const activeDraft = useRef<string | null>(null);
+  const failedText = useDraftStore((s) => key ? s.failed[key]?.[0] : undefined);
   const draftTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
 
   const updateInputText = useCallback((text: string) => {
@@ -280,31 +292,35 @@ export default function ChatScreen() {
     [insets.bottom]
   );
 
-  // Seed the composer from the saved draft; flush it back on leave
+  // Seed the composer from this account's draft. A late send failure from
+  // another room must never replace what the user is currently typing.
   useEffect(() => {
-    if (!roomId) return;
-
-    const draft = useDraftStore.getState().drafts[roomId]?.text ?? "";
-    inputTextRef.current = draft;
-    setInputText(draft);
-
+    activeDraft.current = key;
+    const readDraft = () => key ? useDraftStore.getState().drafts[key]?.text ?? "" : "";
+    updateInputText(readDraft());
+    const unsubscribe = useDraftStore.persist.onFinishHydration(() => {
+      if (!inputTextRef.current) updateInputText(readDraft());
+    });
+    setReplyTo(null);
+    setTrackedMentions([]);
+    setChatError("");
     return () => {
+      unsubscribe();
+      activeDraft.current = null;
       clearTimeout(draftTimerRef.current);
-      useDraftStore.getState().setDraft(roomId, inputTextRef.current);
+      if (key) useDraftStore.getState().setDraft(key, inputTextRef.current);
     };
-  }, [roomId]);
+  }, [key, updateInputText]);
 
   const handleChangeText = useCallback(
     (text: string) => {
-      inputTextRef.current = text;
-      setInputText(text);
-
+      updateInputText(text);
       clearTimeout(draftTimerRef.current);
       draftTimerRef.current = setTimeout(() => {
-        if (roomId) useDraftStore.getState().setDraft(roomId, text);
+        if (key) useDraftStore.getState().setDraft(key, inputTextRef.current);
       }, DRAFT_SAVE_DEBOUNCE_MS);
     },
-    [roomId]
+    [key, updateInputText]
   );
 
   // Feature data: pinned list, saved bookmarks, pending scheduled sends.
@@ -587,41 +603,41 @@ export default function ChatScreen() {
 
   const handleSend = useCallback(
     async (content: string) => {
-      if (chatError) setChatError("");
-
-      // Only mentions whose @username survived edits are persisted
+      if (!key || !content.trim() || !inputTextRef.current.trim()) return;
       const mentions = extractMentions(content, trackedMentions);
+      setChatError("");
       setTrackedMentions([]);
-
-      // Composer + persisted draft clear as soon as the send is issued
+      setReplyTo(null);
       updateInputText("");
       clearTimeout(draftTimerRef.current);
-      if (roomId) useDraftStore.getState().clearDraft(roomId);
+      useDraftStore.getState().clearDraft(key);
 
-      if (replyTo) {
-        if (!user) return;
-        try {
-          await messageService.sendMessage({
-            room_id: roomId!,
-            sender_id: user.id,
-            content: content.trim(),
-            type: "text",
-            reply_to: replyTo.id,
-            metadata: mentions.length ? ({ mentions } as any) : null,
-          });
-        } catch (err: unknown) {
-          console.error("[ChatScreen] send reply", err);
-          const msg =
-            err instanceof Error ? err.message : t("message.sendFailed");
-          setChatError(msg);
+      try {
+        await sendMessage(content, mentions, replyTo?.id);
+      } catch {
+        const drafts = useDraftStore.getState();
+        if (activeDraft.current !== key || inputTextRef.current) {
+          drafts.rememberFailed(key, content);
+          return;
         }
-        setReplyTo(null);
-      } else {
-        sendMessage(content, mentions);
+        updateInputText(content);
+        drafts.setDraft(key, content);
+        setTrackedMentions(mentions);
+        setReplyTo((current) => current ?? replyTo);
+        setChatError(t("message.sendFailed"));
       }
     },
-    [replyTo, sendMessage, roomId, user, chatError, updateInputText, trackedMentions]
+    [key, replyTo, sendMessage, updateInputText, trackedMentions, t]
   );
+
+  const restoreFailed = () => {
+    if (!key || inputTextRef.current) return;
+    const drafts = useDraftStore.getState();
+    const text = drafts.takeFailed(key);
+    if (!text) return;
+    updateInputText(text);
+    drafts.setDraft(key, text);
+  };
 
   // "+" opens the attachment sheet; the picker/composer follow from there
   const handleAttach = useCallback(() => {
@@ -733,7 +749,19 @@ export default function ChatScreen() {
       </View>
 
       <View className="flex-1">
+        {loadFailed && (
+          <Pressable
+            accessibilityRole="button"
+            onPress={retryLoad}
+            className="mx-4 my-2 rounded-xl bg-danger-bg px-4 py-3"
+          >
+            <Text className="font-sans text-caption text-danger">
+              {t("message.loadFailed")} {t("rooms.retry")}
+            </Text>
+          </Pressable>
+        )}
         <MessageList
+          loadFailed={loadFailed}
           messages={messages}
           loading={loading}
           hasMore={hasMore}
@@ -770,6 +798,21 @@ export default function ChatScreen() {
             <FormMessage>{chatError}</FormMessage>
           </View>
         ) : null}
+        {failedText && (
+          <Pressable
+            onPress={restoreFailed}
+            disabled={!!inputText}
+            accessibilityRole="button"
+            className="border-t border-divider bg-danger-bg px-4 py-2"
+          >
+            <FormMessage>
+              {inputText ? t("message.failedPending") : t("message.restoreFailed")}
+            </FormMessage>
+            <Text numberOfLines={1} className="font-sans text-caption text-fg">
+              {failedText}
+            </Text>
+          </Pressable>
+        )}
         {scheduled.length > 0 && (
           <Pressable
             className="flex-row items-center gap-2 border-t border-divider bg-surface px-4 py-2 active:bg-pressed"

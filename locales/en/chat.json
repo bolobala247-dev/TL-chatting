@@ -1,6 +1,8 @@
 {
   "defaultRoomName": "Chat",
   "rooms": {
+    "loadFailed": "Could not load conversations.",
+    "retry": "Try again",
     "emptyTitle": "No conversations yet",
     "emptySubtitle": "Tap the + button to start chatting with friends",
     "noMessages": "No messages yet",
@@ -10,6 +12,7 @@
     "unpin": "Unpin",
     "pinConversation": "Pin conversation",
     "unpinConversation": "Unpin conversation",
+    "unsent": "Send or discard unsent messages before deleting the conversation.",
     "deleteConversation": "Delete conversation",
     "deleteConversationTitle": "Delete conversation?",
     "deleteConversationConfirm": "The conversation will be removed from your list. Other people's messages will not be deleted.",
@@ -119,6 +122,9 @@
     "recallFailed": "Couldn't delete the message",
     "pinFailed": "Couldn't pin the message",
     "saveFailed": "Couldn't save the message",
+    "loadFailed": "Could not load messages.",
+    "failedPending": "Message not sent. Clear the composer to restore it.",
+    "restoreFailed": "Message not sent. Tap to restore the text.",
     "sendFailed": "Couldn't send the message",
     "sendImageFailed": "Couldn't send the photo",
     "sendImageFailedDetail": "Couldn't send the photo: {{message}}",

@@ -11,7 +11,8 @@ import { useTranslation } from "react-i18next";
 import { FlashList } from "@shopify/flash-list";
 import { useRooms } from "@/src/hooks/useRooms";
 import { useAuthStore } from "@/src/stores/authStore";
-import { useChatStore } from "@/src/stores/chatStore";
+import { cacheService } from "@/src/services/cacheService";
+import { syncService } from "@/src/services/syncService";
 import { useRoomStore } from "@/src/stores/roomStore";
 import { hapticImpact, hapticSelection } from "@/src/lib/haptics";
 import { RoomListItem } from "@/src/components/rooms/RoomListItem";
@@ -32,7 +33,7 @@ export default function ChatsScreen() {
   const user = useAuthStore((s) => s.user);
   const toggleBookmark = useRoomStore((s) => s.toggleBookmark);
   const deleteConversation = useRoomStore((s) => s.deleteConversation);
-  const { rooms, loading, refresh } = useRooms();
+  const { rooms, loading, error, refresh } = useRooms();
   const [showCreateRoom, setShowCreateRoom] = useState(false);
   const [actionRoom, setActionRoom] = useState<RoomWithLastMessage | null>(null);
   const [showRoomActions, setShowRoomActions] = useState(false);
@@ -41,10 +42,9 @@ export default function ChatsScreen() {
 
   const handleRoomPress = useCallback(
     (roomId: string) => {
-      // Warm the in-memory cache before navigating: page 1 races the screen
-      // transition, and the chat-screen mount fetch dedups against this
-      // request while it's still in flight (chatStore inFlightFetches).
-      void useChatStore.getState().fetchMessages(roomId);
+      // Share the mount's sync request instead of racing a full page
+      // against a delta for the same conversation.
+      void syncService.syncNow({ room: roomId });
       router.push(`/chat/${roomId}` as any);
     },
     [router]
@@ -77,6 +77,10 @@ export default function ChatsScreen() {
     const target = deleteRoom;
     setDeleteRoom(null);
     try {
+      if (await cacheService.hasUnsent(target.room_id)) {
+        setRoomError(t("rooms.unsent"));
+        return;
+      }
       await deleteConversation(target.room_id);
     } catch (error: unknown) {
       console.error("[ChatsScreen] delete conversation", error);
@@ -97,7 +101,7 @@ export default function ChatsScreen() {
   );
 
   const renderEmpty = useCallback(() => {
-    if (loading) return null;
+    if (loading || error) return null;
     return (
       <EmptyState
         icon={{
@@ -109,7 +113,7 @@ export default function ChatsScreen() {
         subtitle={t("rooms.emptySubtitle")}
       />
     );
-  }, [loading, t]);
+  }, [loading, error, t]);
 
   return (
     <View className="flex-1 bg-background">
@@ -131,6 +135,18 @@ export default function ChatsScreen() {
           </Text>
         </Pressable>
       </View>
+
+      {error && (
+        <Pressable
+          accessibilityRole="button"
+          onPress={refresh}
+          className="mx-4 mb-2 rounded-xl bg-danger-bg px-4 py-3"
+        >
+          <Text className="font-sans text-caption text-danger">
+            {t("rooms.loadFailed")} {t("rooms.retry")}
+          </Text>
+        </Pressable>
+      )}
 
       {/* FlashList recycles row views (FlatList unmounts them) — cheaper
           long-list scrolling. FlashList can't stretch an empty container

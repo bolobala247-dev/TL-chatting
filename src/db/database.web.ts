@@ -22,7 +22,7 @@ export type WebSQLiteDatabase = {
 
 export const isSqliteAvailable = false;
 
-export async function openDatabase(): Promise<never> {
+export async function openDatabase(_userId: string): Promise<never> {
   throw new Error("SQLite không khả dụng trên web (isSqliteAvailable=false)");
 }
 

@@ -84,7 +84,7 @@
     "email": "Email",
     "signOut": "Đăng xuất",
     "signOutConfirmTitle": "Đăng xuất",
-    "signOutConfirmMessage": "Bạn có chắc muốn đăng xuất?",
+    "signOutConfirmMessage": "Đăng xuất sẽ xoá các tin chưa gửi và ảnh đang chờ tải lên trên thiết bị này. Bạn muốn tiếp tục?",
     "signOutFailed": "Không thể đăng xuất, vui lòng thử lại"
   }
 }

@@ -21,6 +21,7 @@ import type { Repositories } from "@/src/db/repositories/types";
  * today's network-first flow (same convention as the web no-op adapter).
  */
 export const databaseService = {
+  ownerId: null as string | null,
   _repositories: null as Repositories | null,
   _initializing: null as Promise<void> | null,
 
@@ -46,20 +47,22 @@ export const databaseService = {
    * Opens the database and applies pending migrations. Idempotent and
    * concurrency-safe; never throws (failures only disable the cache tier).
    */
-  async init(): Promise<void> {
+  async init(userId: string): Promise<void> {
     if (!isSqliteAvailable || this._repositories) return;
     if (this._initializing) return this._initializing;
 
     this._initializing = (async () => {
       try {
-        const db = await openDatabase();
+        const db = await openDatabase(userId);
         await runMigrations(db);
         // Best-effort FTS5 layer for local search (Phase 8B) — created OUTSIDE
         // the migration chain so a build lacking FTS5 degrades to a LIKE scan
         // instead of failing init and disabling the ENTIRE cache. Never throws.
         await ensureSearchFtsSchema(db);
+        this.ownerId = userId;
         this._repositories = createRepositories(db);
       } catch (err) {
+        await this.close();
         console.error("[databaseService] init failed — cache disabled", err);
       } finally {
         this._initializing = null;
@@ -71,6 +74,7 @@ export const databaseService = {
 
   /** Closes the connection (e.g. before background teardown). */
   async close(): Promise<void> {
+    this.ownerId = null;
     this._repositories = null;
     await closeDatabase().catch((err) =>
       console.error("[databaseService] close", err)
@@ -83,6 +87,10 @@ export const databaseService = {
    * scratch via the migration chain.
    */
   async wipe(): Promise<void> {
+    this.ownerId = null;
+    this._repositories = null;
+    await this._initializing;
+    this.ownerId = null;
     this._repositories = null;
     await deleteDatabase().catch((err) =>
       console.error("[databaseService] wipe", err)

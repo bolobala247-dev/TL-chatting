@@ -152,6 +152,10 @@ function createMessageRepository(db: SQLiteDatabase): MessageRepository {
       for (const m of messages) {
         await stmt.executeAsync(toMessageRowParams(m));
       }
+      // A server page or delta can confirm a UUID before the HTTP ACK.
+      await txn.runAsync(
+        "DELETE FROM outbox WHERE EXISTS (SELECT 1 FROM messages WHERE messages.id = outbox.id AND status = 'sent')"
+      );
     } finally {
       await stmt.finalizeAsync();
     }
@@ -169,7 +173,7 @@ function createMessageRepository(db: SQLiteDatabase): MessageRepository {
       await db.withExclusiveTransactionAsync(async (txn) => {
         if (messages.length === 0) {
           // Fresh page 1 is empty → the room has no visible history left
-          await txn.runAsync("DELETE FROM messages WHERE room_id = ?", [
+          await txn.runAsync("DELETE FROM messages WHERE status = 'sent' AND room_id = ?", [
             roomId,
           ]);
           return;
@@ -185,12 +189,19 @@ function createMessageRepository(db: SQLiteDatabase): MessageRepository {
         );
         if (oldest != null) {
           await txn.runAsync(
-            "DELETE FROM messages WHERE room_id = ? AND created_at >= ?",
+            "DELETE FROM messages WHERE status = 'sent' AND room_id = ? AND created_at >= ?",
             [roomId, oldest]
           );
         }
         await upsertInTxn(txn, messages);
       });
+    },
+
+    async hasUnsent(roomId) {
+      return !!(await db.getFirstAsync(
+        "SELECT 1 FROM messages WHERE room_id = ? AND status <> 'sent' LIMIT 1",
+        [roomId]
+      ));
     },
 
     async getPageByRoom(roomId, limit, before) {
@@ -203,9 +214,11 @@ function createMessageRepository(db: SQLiteDatabase): MessageRepository {
           )
         : await db.getAllAsync<MessageRow>(
             `SELECT * FROM messages
-              WHERE room_id = ?
-              ORDER BY created_at DESC LIMIT ?`,
-            [roomId, limit]
+              WHERE room_id = ? AND (status <> 'sent' OR id IN (
+                SELECT id FROM messages WHERE room_id = ? AND status = 'sent'
+                ORDER BY created_at DESC LIMIT ?
+              )) ORDER BY created_at DESC`,
+            [roomId, roomId, limit]
           );
       return rows.map(rowToMessage);
     },
@@ -241,13 +254,13 @@ function createMessageRepository(db: SQLiteDatabase): MessageRepository {
     },
 
     async deleteByRoom(roomId) {
-      await db.runAsync("DELETE FROM messages WHERE room_id = ?", [roomId]);
+      await db.runAsync("DELETE FROM messages WHERE status = 'sent' AND room_id = ?", [roomId]);
     },
 
     async pruneRoom(roomId, keep) {
       await db.runAsync(
         `DELETE FROM messages
-          WHERE room_id = ? AND id NOT IN (
+          WHERE status = 'sent' AND room_id = ? AND id NOT IN (
             SELECT id FROM messages
              WHERE room_id = ?
              ORDER BY created_at DESC LIMIT ?
@@ -657,7 +670,7 @@ function createOutboxRepository(db: SQLiteDatabase): OutboxRepository {
     async markFailed(id, error, _permanent) {
       const now = new Date().toISOString();
       await db.withExclusiveTransactionAsync(async (txn) => {
-        await txn.runAsync("UPDATE messages SET status = 'failed' WHERE id = ?", [
+        await txn.runAsync("UPDATE messages SET status = 'failed' WHERE id = ? AND status = 'pending'", [
           id,
         ]);
         await txn.runAsync(

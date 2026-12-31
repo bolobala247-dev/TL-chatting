@@ -1,6 +1,8 @@
 {
   "defaultRoomName": "Chat",
   "rooms": {
+    "loadFailed": "Không tải được danh sách trò chuyện.",
+    "retry": "Thử lại",
     "emptyTitle": "Chưa có cuộc trò chuyện nào",
     "emptySubtitle": "Nhấn nút + để bắt đầu trò chuyện với bạn bè",
     "noMessages": "Chưa có tin nhắn",
@@ -9,6 +11,7 @@
     "unpin": "Bỏ ghim",
     "pinConversation": "Ghim hội thoại",
     "unpinConversation": "Bỏ ghim hội thoại",
+    "unsent": "Hãy gửi hoặc bỏ các tin chưa gửi trước khi xoá cuộc trò chuyện.",
     "deleteConversation": "Xoá cuộc trò chuyện",
     "deleteConversationTitle": "Xoá cuộc trò chuyện?",
     "deleteConversationConfirm": "Cuộc trò chuyện sẽ bị xoá khỏi danh sách của bạn. Tin nhắn của những người khác không bị xoá.",
@@ -114,6 +117,9 @@
     "recallFailed": "Không thể thu hồi tin nhắn",
     "pinFailed": "Không thể ghim tin nhắn",
     "saveFailed": "Không thể lưu tin nhắn",
+    "loadFailed": "Không tải được tin nhắn.",
+    "failedPending": "Có tin chưa gửi. Để trống ô soạn để khôi phục.",
+    "restoreFailed": "Tin chưa gửi. Nhấn để đưa lại vào ô soạn.",
     "sendFailed": "Không thể gửi tin nhắn",
     "sendImageFailed": "Không thể gửi ảnh",
     "sendImageFailedDetail": "Không thể gửi ảnh: {{message}}",

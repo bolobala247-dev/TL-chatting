@@ -5,8 +5,7 @@ import type { MessageWithMeta } from "@/src/types";
  *
  * Pure and idempotent: applying the same server batch twice yields the same
  * window. Dedups by message id (server row wins on content/flags), preserves
- * the locally-embedded reactions/votes (the delta select does not re-embed
- * them; the live realtime path keeps them current — §4.3/§17 C4), re-sorts
+ * local reactions/votes only if omitted from the server response, re-sorts
  * newest-first by created_at, and caps to the in-memory window size.
  *
  * No SQLite, no store, no side effects — this is the single place that knows
@@ -14,16 +13,16 @@ import type { MessageWithMeta } from "@/src/types";
  * (via syncService/chatStore) and reasoning about persistence use it.
  */
 
-// Server row wins on every server-authoritative field; local meta embeds are
-// preserved because the delta does not carry them.
+// A delta select includes embeds. An empty array means the last vote or
+// reaction was removed. Only a raw event missing the embed needs a fallback.
 function mergeRow(
   existing: MessageWithMeta,
   server: MessageWithMeta
 ): MessageWithMeta {
   return {
     ...server,
-    message_reactions: existing.message_reactions,
-    poll_votes: existing.poll_votes,
+    message_reactions: server.message_reactions ?? existing.message_reactions,
+    poll_votes: server.poll_votes ?? existing.poll_votes,
   };
 }
 
@@ -48,5 +47,5 @@ export function mergeMessageWindow(
   );
   merged.sort((a, b) => timeById.get(b.id)! - timeById.get(a.id)!);
 
-  return merged.length > cap ? merged.slice(0, cap) : merged;
+  return merged.length > cap ? merged.filter((m, i) => i < cap || m.outbox_status) : merged;
 }

@@ -62,6 +62,10 @@ function advanceMessageCursors(messages: MessageWithMeta[]): void {
 }
 
 export const cacheService = {
+  canQueue(userId: string): boolean {
+    return databaseService.isReady && databaseService.ownerId === userId;
+  },
+
   // -------------------------------------------------------------------------
   // Reads (hydration)
   // -------------------------------------------------------------------------
@@ -130,32 +134,41 @@ export const cacheService = {
    * Persist a fresh page-1 result: refreshes the newest cached window so
    * rows deleted server-side don't linger (see replaceNewestWindow).
    */
-  saveMessagePage(roomId: string, messages: MessageWithMeta[]): void {
+  saveMessagePage(
+    roomId: string,
+    messages: MessageWithMeta[],
+    snapshot = messages
+  ): void {
     const repos = databaseService.repositories;
     if (!repos) return;
     const rows = messages.filter(isPersistable);
     void repos.messages
       .replaceNewestWindow(roomId, rows)
+      .then(() => {
+        if (repos === databaseService.repositories) advanceMessageCursors(snapshot);
+      })
       .catch((err) => console.error("[cacheService] saveMessagePage", err));
-    // Advance the room cursor to the newest updated_at just persisted (§17 C5)
-    advanceMessageCursors(rows);
     // Reconcile the search index for the same window (Phase 8B §6) — beside the
     // cursor seam, fire-and-forget, flag-gated inside the indexer.
     void searchIndexer.applyPage(roomId, rows);
   },
 
   /** Upsert individual messages (older pages, realtime events, confirmed sends). */
-  saveMessages(messages: MessageWithMeta[]): void {
+  saveMessages(messages: MessageWithMeta[], options?: { completeDelta: boolean }): void {
     const repos = databaseService.repositories;
     if (!repos) return;
     const rows = messages.filter(isPersistable);
     if (rows.length === 0) return;
     void repos.messages
       .upsertMany(rows)
+      .then(() => {
+        // A lone realtime event or ACK can arrive before an older missed
+        // message. Only a complete, persisted delta can advance the cursor.
+        if (options?.completeDelta && repos === databaseService.repositories) {
+          advanceMessageCursors(rows);
+        }
+      })
       .catch((err) => console.error("[cacheService] saveMessages", err));
-    // Every ingest point funnels through here, so this single call makes all
-    // user-visible mutations advance the cursor (Invariant #5, §17 C5)
-    advanceMessageCursors(rows);
     // …and index the same batch for local search (Phase 8B §6) — the indexer
     // rides this exact seam, fire-and-forget, flag-gated internally.
     void searchIndexer.apply(rows);
@@ -232,22 +245,20 @@ export const cacheService = {
   // Outbox (Phase 5A) — durable send queue, never-throw wrappers
   // -------------------------------------------------------------------------
   //
-  // 1:1 facade over OutboxRepository so the service/store layers never import
-  // src/db/* directly. Writes never throw: if the cache is unavailable (web,
-  // init failure) or a write fails, the send degrades to today's in-RAM
-  // optimistic behavior (F9/F10) — the message still shows, just without
-  // durability. Reads return [] when unavailable.
-
-  /** Persist a pending send (message row status=pending + outbox row, one txn). */
+  // Authoring must report failed commits to the composer. Reads remain
+  // best-effort, but an uncommitted send cannot be handed to the worker.
   async enqueueOutbox(message: MessageWithMeta, createdAt: string): Promise<void> {
     const repos = databaseService.repositories;
-    if (!repos) return;
-    try {
-      await repos.outbox.enqueue(message, createdAt);
-      diag.count("outbox.enqueued", 1);
-    } catch (err) {
-      console.error("[cacheService] enqueueOutbox", err);
+    if (!repos || message.sender_id !== databaseService.ownerId) {
+      throw new Error("Outbox unavailable");
     }
+    await repos.outbox.enqueue(message, createdAt);
+    diag.count("outbox.enqueued", 1);
+  },
+
+  async hasUnsent(roomId: string): Promise<boolean> {
+    const repos = databaseService.repositories;
+    return repos ? repos.messages.hasUnsent(roomId) : false;
   },
 
   /** Every outbox item (pending + failed), FIFO by created_at; [] when
@@ -270,10 +281,6 @@ export const cacheService = {
     if (!repos) return;
     try {
       await repos.outbox.markSent(id, serverRow);
-      // Adopting the server row is the one outbox transition that advances the
-      // messages sync cursor (§9.2): un-ACKed rows never do, so a pending local
-      // row can't poison the server-authored delta cursor (Invariant #4).
-      advanceMessageCursors([serverRow]);
     } catch (err) {
       console.error("[cacheService] markOutboxSent", err);
     }
@@ -336,7 +343,7 @@ export const cacheService = {
     tasks: UploadTask[]
   ): Promise<void> {
     const repos = databaseService.repositories;
-    if (!repos) throw new Error("local cache unavailable");
+    if (!repos || databaseService.ownerId !== message.sender_id) throw new Error("local cache unavailable");
     // Unlike the other wrappers this THROWS on failure: staging succeeded but
     // durability failed → the caller must remove the RAM bubble (design M9)
     // rather than show a message that would silently vanish on restart.
@@ -526,11 +533,9 @@ export const cacheService = {
 
   /**
    * Logout: close + delete the database file (cached plaintext must not
-   * survive an account switch), then reopen an empty one so the next login
-   * in the same app run gets a working cache. Never throws.
+   * survive an account switch). AuthGate opens the next account's file.
    */
   async wipe(): Promise<void> {
     await databaseService.wipe();
-    await databaseService.init();
   },
 };

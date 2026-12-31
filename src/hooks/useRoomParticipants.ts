@@ -17,23 +17,28 @@ export function useRoomParticipants(roomId: string) {
   );
 
   useEffect(() => {
-    if (!roomId) return;
+    if (!userId || !roomId) return;
 
     // Deferred past the navigation transition: participants only feed the
     // header subtitle + read receipts, not first paint. Peer presence chains
     // off this fetch (otherProfile → usePeerPresence), so it defers too.
+    let disposed = false;
     const task = InteractionManager.runAfterInteractions(() => {
       roomService
         .getRoomParticipants(roomId)
         .then((rows) => {
+          if (disposed) return;
           useChatStore.getState().setRoomParticipants(roomId, rows);
         })
         .catch((err) =>
           console.error("[useRoomParticipants] fetch", err)
         );
     });
-    return () => task.cancel();
-  }, [roomId]);
+    return () => {
+      disposed = true;
+      task.cancel();
+    };
+  }, [roomId, userId]);
 
   const otherProfile =
     participants.find((p) => p.user_id !== userId)?.profiles ?? null;

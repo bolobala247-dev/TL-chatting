@@ -23,7 +23,7 @@ import { diag } from "@/src/lib/diagnostics";
 
 // Stable per-app-session id so multiple devices of the same user collapse to
 // one online status (§6.10). Fresh per launch — sufficient for de-dup.
-const DEVICE_ID = Crypto.randomUUID();
+let deviceId: string | undefined;
 
 type LocalState = "Offline" | "Online" | "Away" | "Background";
 
@@ -36,7 +36,8 @@ let appStateBound = false;
 // Source-side privacy gate (§6.9): a user who set online_visibility='nobody'
 // broadcasts nothing, so peers never receive an "online" for them.
 function canBroadcast(): boolean {
-  return usePrivacyStore.getState().settings?.online_visibility !== "nobody";
+  // Room broadcasts cannot enforce a per-peer contacts list.
+  return usePrivacyStore.getState().settings?.online_visibility === "everyone";
 }
 
 // Flatten Realtime's Record<presenceKey, meta[]> into our meta list, keeping
@@ -68,7 +69,7 @@ function trackState(next: "online" | "away"): void {
   if (!active || !canBroadcast()) return;
   const meta: PresenceMeta = {
     user_id: active.userId,
-    device_id: DEVICE_ID,
+    device_id: (deviceId ??= Crypto.randomUUID()),
     state: next,
     last_active_at: new Date().toISOString(),
   };
@@ -106,6 +107,13 @@ function startAwayTimer(): void {
 function bindAppState(): void {
   if (appStateBound) return;
   appStateBound = true;
+  usePrivacyStore.subscribe((state, prev) => {
+    if (!active || state.settings?.online_visibility === prev.settings?.online_visibility) return;
+    if (!canBroadcast()) void active.channel.untrack();
+    else if (localState === "Online" || localState === "Away") {
+      trackState(localState === "Online" ? "online" : "away");
+    }
+  });
   AppState.addEventListener("change", (s) => {
     if (!FEATURE_PUSH_PRESENCE || !active) return;
     if (s === "active") {

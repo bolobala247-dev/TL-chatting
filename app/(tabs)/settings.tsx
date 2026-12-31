@@ -48,11 +48,16 @@ export default function SettingsScreen() {
   const { t, i18n } = useTranslation(["settings", "profile", "common", "errors"]);
   const router = useRouter();
   const tabBarSpace = useTabBarSpace();
-  const { profile, user, signOut, fetchProfile } = useAuthStore();
+  const profile = useAuthStore((s) => s.profile);
+  const user = useAuthStore((s) => s.user);
+  const signOut = useAuthStore((s) => s.signOut);
+  const fetchProfile = useAuthStore((s) => s.fetchProfile);
   const { preference, colors, setPreference } = useTheme();
-  const [displayName, setDisplayName] = useState(
-    profile?.display_name || ""
-  );
+  // The profile can arrive after navigation. Only a local edit overrides it.
+  const [nameEdit, setNameEdit] = useState<{ userId: string; text: string } | null>(null);
+  const displayName = nameEdit && nameEdit.userId === user?.id
+    ? nameEdit.text
+    : profile?.display_name ?? "";
   const [saving, setSaving] = useState(false);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [showSignOutConfirm, setShowSignOutConfirm] = useState(false);
@@ -108,7 +113,7 @@ export default function SettingsScreen() {
   };
 
   const handleSaveProfile = async () => {
-    if (!user) return;
+    if (!user || !profile || saving) return;
     setSaving(true);
     setProfileSuccess("");
     setProfileError("");
@@ -255,7 +260,7 @@ export default function SettingsScreen() {
             label={t("profile:displayName.label")}
             value={displayName}
             onChangeText={(text) => {
-              setDisplayName(text);
+              if (user) setNameEdit({ userId: user.id, text });
               if (profileError) setProfileError("");
               if (profileSuccess) setProfileSuccess("");
             }}
@@ -272,6 +277,7 @@ export default function SettingsScreen() {
           <Button
             title={t("profile:save")}
             onPress={handleSaveProfile}
+            disabled={!profile}
             loading={saving}
             variant="primary"
           />

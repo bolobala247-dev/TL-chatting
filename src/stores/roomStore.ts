@@ -20,7 +20,7 @@ interface RoomState {
     type: string | null
   ) => void;
   incrementUnread: (roomId: string) => void;
-  clearUnread: (roomId: string) => void;
+  clearUnread: (roomId: string, readAt?: string) => void;
   toggleBookmark: (roomId: string, userId: string) => Promise<void>;
   deleteConversation: (roomId: string) => Promise<void>;
   reset: () => void;
@@ -37,12 +37,18 @@ function sortRooms(rooms: RoomWithLastMessage[]): RoomWithLastMessage[] {
   });
 }
 
+// A reset or a newer full refresh invalidates earlier network/cache reads.
+let requestId = 0;
+let generation = 0;
+
 export const useRoomStore = create<RoomState>((set, get) => ({
   rooms: [],
   loading: false,
   error: null,
 
   fetchRooms: async (userId) => {
+    const request = ++requestId;
+    let received = false;
     // Hydrate-first (Phase 3): when RAM is empty (cold start), paint the
     // cached list instantly while the network snapshot loads. The cached
     // rows only apply while RAM is still empty, so a fast network response
@@ -50,6 +56,7 @@ export const useRoomStore = create<RoomState>((set, get) => ({
     // `loading` so the background refresh is silent (no spinner over data).
     if (get().rooms.length === 0) {
       void cacheService.getRooms().then((cached) => {
+        if (request !== requestId || received) return;
         if (cached.length > 0 && get().rooms.length === 0) {
           set({ rooms: cached, loading: false });
         }
@@ -59,11 +66,14 @@ export const useRoomStore = create<RoomState>((set, get) => ({
     set({ loading: true, error: null });
     try {
       const rooms = await roomService.getUserRooms(userId);
+      if (request !== requestId) return;
+      received = true;
       set({ rooms, loading: false });
       // Write-through: persist the fresh snapshot (async, never blocks UI)
       cacheService.saveRooms(rooms);
-    } catch (error: any) {
-      set({ error: error.message, loading: false });
+    } catch (error) {
+      if (request !== requestId) return;
+      set({ error: error instanceof Error ? error.message || "offline" : "offline", loading: false });
     }
   },
 
@@ -86,7 +96,8 @@ export const useRoomStore = create<RoomState>((set, get) => ({
     set((state) => ({
       rooms: sortRooms(
         state.rooms.map((room) =>
-          room.room_id === roomId
+          room.room_id === roomId &&
+          (!room.last_message_at || Date.parse(timestamp) >= Date.parse(room.last_message_at))
             ? {
                 ...room,
                 last_message_content: content,
@@ -110,18 +121,21 @@ export const useRoomStore = create<RoomState>((set, get) => ({
     }));
   },
 
-  clearUnread: (roomId) => {
+  clearUnread: (roomId, readAt) => {
     set((state) => ({
       rooms: state.rooms.map((room) =>
-        room.room_id === roomId ? { ...room, unread_count: 0 } : room
+        room.room_id === roomId && room.unread_count > 0 &&
+        (!readAt || !room.last_message_at || Date.parse(readAt) >= Date.parse(room.last_message_at))
+          ? { ...room, unread_count: 0 }
+          : room
       ),
     }));
   },
 
   // Optimistic bookmark toggle: reorder immediately, roll back on error
   toggleBookmark: async (roomId, userId) => {
-    const previous = get().rooms;
-    const room = previous.find((r) => r.room_id === roomId);
+    const started = generation;
+    const room = get().rooms.find((r) => r.room_id === roomId);
     if (!room) return;
 
     const next = !room.bookmarked_at;
@@ -139,22 +153,40 @@ export const useRoomStore = create<RoomState>((set, get) => ({
       await roomService.setRoomBookmark(roomId, userId, next);
     } catch (error) {
       console.error("[roomStore] toggleBookmark", error);
-      set({ rooms: previous });
+      if (started !== generation) return;
+      // Undo only this pin. Other rooms may have received new messages.
+      set((state) => ({
+        rooms: sortRooms(state.rooms.map((r) =>
+          r.room_id === roomId && r.bookmarked_at === optimisticAt
+            ? { ...r, bookmarked_at: room.bookmarked_at }
+            : r
+        )),
+      }));
     }
   },
 
   deleteConversation: async (roomId) => {
+    const started = generation;
     const previous = get().rooms;
+    const removed = previous.find((r) => r.room_id === roomId);
     set({ rooms: previous.filter((room) => room.room_id !== roomId) });
     try {
       await roomService.deleteConversation(roomId);
+      if (started !== generation) return;
       cacheService.saveRooms(get().rooms);
     } catch (error) {
       console.error("[roomStore] deleteConversation", error);
-      set({ rooms: previous });
+      if (started !== generation) return;
+      if (removed && !get().rooms.some((r) => r.room_id === roomId)) {
+        set({ rooms: sortRooms([...get().rooms, removed]) });
+      }
       throw error;
     }
   },
 
-  reset: () => set({ rooms: [], loading: false, error: null }),
+  reset: () => {
+    requestId++;
+    generation++;
+    set({ rooms: [], loading: false, error: null });
+  },
 }));

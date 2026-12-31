@@ -28,6 +28,8 @@ interface ChatState {
   messages: Record<string, MessageWithMeta[]>;
   // Per-room loading so pagination in one room never blocks another
   loadingByRoom: Record<string, boolean>;
+  // null = page one failed, string = failed history cursor, undefined = OK.
+  failedPage: Record<string, string | null | undefined>;
   hasMore: Record<string, boolean>;
   activeRoomId: string | null;
   // Participants cached per room: header + read-receipt watermarks
@@ -48,7 +50,7 @@ interface ChatState {
   // persist); markMessageSent generalizes replaceOptimisticMessage (adopt the
   // server row, clear the send-state annotation); markMessageFailed parks the
   // RAM row as failed (durable state is written by the worker via the repo).
-  enqueueOptimistic: (message: MessageWithMeta) => void;
+  enqueueOptimistic: (message: MessageWithMeta) => Promise<void>;
   markMessageSent: (serverRow: Message) => void;
   markMessageFailed: (id: string) => void;
   // Media pipeline (Phase 7B) — additive; flag-off never touches these.
@@ -96,7 +98,17 @@ interface ChatState {
 // prefetch page 1 on press without racing the mount fetch into a duplicate
 // request. Only *concurrent* requests dedup — a completed fetch never blocks
 // a fresh one, so no realtime gap can hide behind a stale skip.
-const inFlightFetches = new Set<string>();
+// Remember mutations that race the server snapshot. Hydrated rows are
+// deliberately NOT mutations: a fresh empty response must clear stale cache.
+type PageChange = "insert" | "update" | "delete";
+const inFlightFetches = new Map<string, Map<string, PageChange>>();
+let generation = 0;
+
+function noteChange(roomId: string, id: string, change: PageChange) {
+  const changes = inFlightFetches.get(`${roomId}|`);
+  if (!changes || (change === "update" && changes.has(id))) return;
+  changes.set(id, change);
+}
 
 // LRU recency stamps per room, used to pick eviction victims.
 const lruStamp = new Map<string, number>();
@@ -158,6 +170,7 @@ function prefetchAlbumImages(rows: MessageWithMeta[]): void {
 export const useChatStore = create<ChatState>((set, get) => ({
   messages: {},
   loadingByRoom: {},
+  failedPage: {},
   hasMore: {},
   activeRoomId: null,
   participantsByRoom: {},
@@ -176,6 +189,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       let messages = state.messages;
       let hasMore = state.hasMore;
       let loadingByRoom = state.loadingByRoom;
+      let failedPage = state.failedPage;
       let participantsByRoom = state.participantsByRoom;
 
       // Trim the room we're leaving — never the active one, so trimming can
@@ -185,7 +199,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         if (rows && rows.length > ROOM_CACHE_TRIM_SIZE) {
           messages = {
             ...messages,
-            [prev]: rows.slice(0, ROOM_CACHE_TRIM_SIZE),
+            [prev]: rows.filter((m, i) => i < ROOM_CACHE_TRIM_SIZE || m.outbox_status),
           };
           // Older pages were dropped — pagination must refetch them
           hasMore = { ...hasMore, [prev]: true };
@@ -203,11 +217,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
           messages = { ...messages };
           hasMore = { ...hasMore };
           loadingByRoom = { ...loadingByRoom };
+          failedPage = { ...failedPage };
           participantsByRoom = { ...participantsByRoom };
           for (const id of victims) {
             delete messages[id];
             delete hasMore[id];
             delete loadingByRoom[id];
+            delete failedPage[id];
             delete participantsByRoom[id];
             lruStamp.delete(id);
           }
@@ -219,6 +235,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         messages,
         hasMore,
         loadingByRoom,
+        failedPage,
         participantsByRoom,
       };
     });
@@ -227,7 +244,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
   fetchMessages: async (roomId, cursor) => {
     const flightKey = `${roomId}|${cursor ?? ""}`;
     if (inFlightFetches.has(flightKey)) return;
-    inFlightFetches.add(flightKey);
+    const changes = new Map<string, PageChange>();
+    let received = false;
+    const started = generation;
+    inFlightFetches.set(flightKey, changes);
 
     // Hydrate-first (Phase 3, page 1 only): a room with no rows in RAM
     // paints its newest cached window immediately, replacing the full-screen
@@ -237,24 +257,43 @@ export const useChatStore = create<ChatState>((set, get) => ({
       void cacheService
         .getRoomMessages(roomId, MESSAGES_PER_PAGE)
         .then((cached) => {
-          if (cached.length === 0) return;
+          if (cached.length === 0 || started !== generation) return;
           set((state) => {
-            // The network page (or an optimistic send) may have landed
-            // first — cached rows never overwrite fresher in-memory data
-            if ((state.messages[roomId] ?? []).length > 0) return state;
-            return withRoomMessages(state, roomId, cached);
+            const live = state.messages[roomId] ?? [];
+            const ids = new Set(live.map((m) => m.id));
+            const extra = cached.filter((row) =>
+              !ids.has(row.id) && !changes.has(row.id) &&
+              (!received || row.outbox_status)
+            );
+            if (!extra.length) return state;
+            const rows = [...live, ...extra].sort((a, b) =>
+              Date.parse(b.created_at ?? "") - Date.parse(a.created_at ?? "")
+            );
+            return withRoomMessages(state, roomId, rows);
           });
         });
     }
 
     set((state) => ({
       loadingByRoom: { ...state.loadingByRoom, [roomId]: true },
+      failedPage: { ...state.failedPage, [roomId]: undefined },
     }));
     try {
       const newMessages = await messageService.getMessages(roomId, cursor);
+      if (started !== generation) return;
+      received = true;
+      const current = get().messages[roomId] ?? [];
+      const pageIds = new Set(newMessages.map((row) => row.id));
+      const existing = cursor
+        ? current
+        : current.filter((row) =>
+            row.id.startsWith("temp-") || (row.outbox_status && !pageIds.has(row.id)) ||
+            changes.get(row.id) === "insert" ||
+            (changes.get(row.id) === "update" && pageIds.has(row.id))
+          );
+      const page = newMessages.filter((row) => changes.get(row.id) !== "delete");
+      const merged = cursor ? [...existing, ...page] : [...page, ...existing];
       set((state) => {
-        const existing = cursor ? (state.messages[roomId] ?? []) : [];
-        const merged = [...existing, ...newMessages];
         const unique = Array.from(
           new Map(merged.map((m) => [m.id, m])).values()
         );
@@ -278,26 +317,42 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (cursor) {
         cacheService.saveMessages(newMessages);
       } else {
-        cacheService.saveMessagePage(roomId, newMessages);
+        // Persist the reconciled snapshot too. Pending/failed rows belong
+        // to the outbox and must never be promoted to confirmed messages.
+        cacheService.saveMessagePage(
+          roomId,
+          get().messages[roomId].filter(
+            (row) => !row.outbox_status && !row.id.startsWith("temp-")
+          ),
+          newMessages
+        );
         // Warm the image cache for the fresh newest window (§8 step 4)
         prefetchAlbumImages(newMessages);
       }
     } catch {
+      if (started !== generation) return;
       set((state) => ({
         loadingByRoom: { ...state.loadingByRoom, [roomId]: false },
+        failedPage: { ...state.failedPage, [roomId]: cursor ?? null },
       }));
     } finally {
-      inFlightFetches.delete(flightKey);
+      if (started === generation) inFlightFetches.delete(flightKey);
     }
   },
 
   addMessage: (message) => {
+    noteChange(message.room_id, message.id, "insert");
+    if (get().messages[message.room_id]?.some((m) => m.id === message.id && m.outbox_status)) {
+      get().markMessageSent(message);
+      void cacheService.markOutboxSent(message.id, message);
+      return;
+    }
     set((state) => {
       const roomMessages = state.messages[message.room_id] ?? [];
       if (roomMessages.some((m) => m.id === message.id)) {
         return state;
       }
-      const next = [message, ...roomMessages];
+      const next: MessageWithMeta[] = [message, ...roomMessages];
       // Bounded window on realtime inserts: inactive rooms stay at the
       // re-open size; the active room only sheds rows past the hard ceiling
       // (reachable only after ~10 pagination pages — accepted tradeoff).
@@ -309,7 +364,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         return withRoomMessages(state, message.room_id, next);
       }
       return {
-        ...withRoomMessages(state, message.room_id, next.slice(0, cap)),
+        ...withRoomMessages(state, message.room_id, next.filter((m, i) => i < cap || m.outbox_status)),
         // Dropped rows are server-side history — pagination can refetch
         hasMore: { ...state.hasMore, [message.room_id]: true },
       };
@@ -320,6 +375,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   updateMessage: (message) => {
+    if (get().messages[message.room_id]?.some((row) => row.id === message.id)) {
+      noteChange(message.room_id, message.id, "update");
+    }
     set((state) =>
       withPatchedMessage(state, message.room_id, message.id, (m) => ({
         ...message,
@@ -336,6 +394,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   removeMessage: (messageId, roomId) => {
+    noteChange(roomId, messageId, "delete");
     set((state) => {
       const roomMessages = state.messages[roomId] ?? [];
       return withRoomMessages(
@@ -358,6 +417,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   replaceOptimisticMessage: (tempId, message) => {
+    noteChange(message.room_id, message.id, "insert");
     set((state) => {
       const roomMessages = state.messages[message.room_id] ?? [];
       // Realtime INSERT may have already delivered the real message:
@@ -384,7 +444,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
   // persist it durably (message row status=pending + outbox row, one txn), so
   // it survives a restart and renders "đang gửi". The id is the final client
   // UUID (no temp-), so echo/ACK/merge all reconcile to this same row.
-  enqueueOptimistic: (message) => {
+  enqueueOptimistic: async (message) => {
+    const started = generation;
+    const retry = get().messages[message.room_id]?.some((row) => row.id === message.id);
     const pending: MessageWithMeta = { ...message, outbox_status: "pending" };
     set((state) => {
       const rows = state.messages[pending.room_id] ?? [];
@@ -400,13 +462,21 @@ export const useChatStore = create<ChatState>((set, get) => ({
           : [pending, ...rows]
       );
     });
-    // created_at is the authoring instant (the ordering key); the repository
-    // applies the monotonic per-room guard (§6.3) and INSERT-OR-REPLACEs the
-    // outbox row so a retry resets attempts=0/state=pending. Never-throw (F9/F10).
-    void cacheService.enqueueOutbox(
-      pending,
-      pending.created_at ?? new Date().toISOString()
-    );
+    try {
+      await cacheService.enqueueOutbox(
+        pending,
+        pending.created_at ?? new Date().toISOString()
+      );
+    } catch (error) {
+      if (started === generation) {
+        if (retry) get().markMessageFailed(message.id);
+        else set((state) => withRoomMessages(
+          state, message.room_id,
+          (state.messages[message.room_id] ?? []).filter((m) => m.id !== message.id)
+        ));
+      }
+      throw error;
+    }
   },
 
   // ACK (§4.2): adopt the server row and drop the send-state annotation. Keyed
@@ -577,11 +647,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   reset: () => {
+    generation++;
     inFlightFetches.clear();
     lruStamp.clear();
     set({
       messages: {},
       loadingByRoom: {},
+      failedPage: {},
       hasMore: {},
       activeRoomId: null,
       participantsByRoom: {},

@@ -16,10 +16,8 @@ import * as SQLite from "expo-sqlite";
  * convention.
  */
 
-// Single shared cache file for now. When hydration lands (Phase 3+) this can
-// switch to a per-user file (logout wipe / multi-account isolation) behind
-// the same open/close API without touching higher layers.
-const DB_NAME = "talo-local.db";
+// Never replay an unowned cache or another user's queue after a cold start.
+let dbName: string | null = null;
 
 export const isSqliteAvailable = true;
 
@@ -27,12 +25,13 @@ let db: SQLite.SQLiteDatabase | null = null;
 let opening: Promise<SQLite.SQLiteDatabase> | null = null;
 
 /** Opens (once) and returns the database handle. Safe to call concurrently. */
-export async function openDatabase(): Promise<SQLite.SQLiteDatabase> {
+export async function openDatabase(userId: string): Promise<SQLite.SQLiteDatabase> {
   if (db) return db;
   if (opening) return opening;
 
   opening = (async () => {
-    const handle = await SQLite.openDatabaseAsync(DB_NAME);
+    dbName = `talo-${encodeURIComponent(userId)}.db`;
+    const handle = await SQLite.openDatabaseAsync(dbName);
     // WAL: readers never block the writer — required for the future
     // hydrate-while-syncing access pattern (roadmap §15)
     await handle.execAsync("PRAGMA journal_mode = WAL;");
@@ -63,5 +62,6 @@ export async function closeDatabase(): Promise<void> {
 /** Full cache wipe: close + delete the file. Recreated on next openDatabase. */
 export async function deleteDatabase(): Promise<void> {
   await closeDatabase();
-  await SQLite.deleteDatabaseAsync(DB_NAME);
+  if (dbName) await SQLite.deleteDatabaseAsync(dbName);
+  dbName = null;
 }

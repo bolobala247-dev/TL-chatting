@@ -22,12 +22,21 @@ import { useRealtimeMessages } from "./useRealtime";
 import type { Message, MessageMention, MessageWithMeta } from "@/src/types";
 
 const EMPTY_MESSAGES: MessageWithMeta[] = [];
+// RAM-only ids also work on HTTP dev servers without web crypto.
+let tempSequence = 0;
 
 export function useMessages(roomId: string) {
   const user = useAuthStore((s) => s.user);
-  const profile = useAuthStore((s) => s.profile);
+  const accountVersion = useAuthStore((s) => s.accountVersion);
   const messages = useChatStore((s) => s.messages[roomId] ?? EMPTY_MESSAGES);
   const loading = useChatStore((s) => s.loadingByRoom[roomId] ?? false);
+  const failedPage = useChatStore((s) => s.failedPage[roomId]);
+  const retryLoad = useCallback(() => {
+    const state = useChatStore.getState();
+    if (state.failedPage[roomId] !== undefined && !state.loadingByRoom[roomId]) {
+      void state.fetchMessages(roomId, state.failedPage[roomId] ?? undefined);
+    }
+  }, [roomId]);
   const hasMore = useChatStore((s) => s.hasMore[roomId] !== undefined ? s.hasMore[roomId] : true);
   const setActiveRoom = useChatStore((s) => s.setActiveRoom);
   const addOptimisticMessage = useChatStore((s) => s.addOptimisticMessage);
@@ -47,6 +56,7 @@ export function useMessages(roomId: string) {
   useRealtimeMessages(roomId);
 
   useEffect(() => {
+    if (!user?.id || !roomId) return;
     setActiveRoom(roomId);
     // Feed the device-local open-frequency model (§2.3): the warm-set selector
     // blends this with recency to keep "frequent but not recent" rooms warm.
@@ -71,7 +81,7 @@ export function useMessages(roomId: string) {
       setActiveRoom(null);
       clearTimeout(undoTimerRef.current);
       setUndoableMessage(null);
-      if (userId) {
+      if (userId && useAuthStore.getState().user?.id === userId) {
         roomService
           .updateLastRead(roomId, userId)
           .catch((err) =>
@@ -84,7 +94,7 @@ export function useMessages(roomId: string) {
   }, [roomId, user?.id]);
 
   const sendMessage = useCallback(
-    async (content: string, mentions?: MessageMention[]) => {
+    async (content: string, mentions?: MessageMention[], replyTo: string | null = null) => {
       if (!user || !content.trim()) return;
 
       // Tagged users ride along in metadata (no schema change)
@@ -95,7 +105,7 @@ export function useMessages(roomId: string) {
       // message persists PENDING (survives restart, renders "đang gửi") and the
       // worker delivers it. No remove-on-error: a failed send parks as FAILED
       // with a retry/delete affordance (§11), the outbox worker owns delivery.
-      if (FEATURE_OFFLINE_OUTBOX) {
+      if (FEATURE_OFFLINE_OUTBOX && cacheService.canQueue(user.id)) {
         const now = new Date().toISOString();
         const optimistic: MessageWithMeta = {
           id: Crypto.randomUUID(),
@@ -104,7 +114,7 @@ export function useMessages(roomId: string) {
           content: content.trim(),
           type: "text",
           media_url: null,
-          reply_to: null,
+          reply_to: replyTo,
           thread_id: null,
           is_edited: false,
           pinned_at: null,
@@ -117,12 +127,12 @@ export function useMessages(roomId: string) {
           created_at: now,
           updated_at: now,
         };
-        enqueueOptimistic(optimistic);
+        await enqueueOptimistic(optimistic);
         outboxService.poke();
         return;
       }
 
-      const tempId = `temp-${Date.now()}`;
+      const tempId = `temp-${++tempSequence}`;
       const optimistic: Message = {
         id: tempId,
         room_id: roomId,
@@ -130,7 +140,7 @@ export function useMessages(roomId: string) {
         content: content.trim(),
         type: "text",
         media_url: null,
-        reply_to: null,
+        reply_to: replyTo,
         thread_id: null,
         is_edited: false,
         pinned_at: null,
@@ -152,8 +162,10 @@ export function useMessages(roomId: string) {
           sender_id: user.id,
           content: content.trim(),
           type: "text",
+          reply_to: replyTo,
           metadata: metadata as any,
         });
+        if (useAuthStore.getState().accountVersion !== accountVersion) return;
         replaceOptimisticMessage(tempId, sent);
 
         // Open the undo window for this message
@@ -162,11 +174,17 @@ export function useMessages(roomId: string) {
         undoTimerRef.current = setTimeout(() => {
           setUndoableMessage(null);
         }, UNDO_SEND_WINDOW_MS);
-      } catch {
-        removeMessage(tempId, roomId);
+      } catch (error) {
+        if (useAuthStore.getState().accountVersion === accountVersion) {
+          removeMessage(tempId, roomId);
+        }
+        throw error;
       }
     },
-    [roomId, user]
+    [
+      roomId, user, accountVersion, addOptimisticMessage, enqueueOptimistic,
+      replaceOptimisticMessage, removeMessage,
+    ]
   );
 
   // Hard delete within the window — realtime DELETE removes it for everyone.
@@ -234,7 +252,7 @@ export function useMessages(roomId: string) {
         return;
       }
 
-      const tempId = `temp-${Date.now()}`;
+      const tempId = `temp-${++tempSequence}`;
       const optimistic: MessageWithMeta = {
         id: tempId,
         room_id: roomId,
@@ -265,13 +283,17 @@ export function useMessages(roomId: string) {
           imageUris,
           caption
         );
-        replaceOptimisticMessage(tempId, sent);
+        if (useAuthStore.getState().accountVersion === accountVersion) {
+          replaceOptimisticMessage(tempId, sent);
+        }
       } catch (err) {
-        removeMessage(tempId, roomId);
+        if (useAuthStore.getState().accountVersion === accountVersion) {
+          removeMessage(tempId, roomId);
+        }
         throw err;
       }
     },
-    [roomId, user]
+    [roomId, user, accountVersion]
   );
 
   const sendPoll = useCallback(
@@ -281,7 +303,7 @@ export function useMessages(roomId: string) {
       // Flag on: poll sends are durable too (§0 — text + poll are in scope). A
       // poll is just a message row (type='poll', metadata carries the question
       // + options), so the same idempotent outbox path applies.
-      if (FEATURE_OFFLINE_OUTBOX) {
+      if (FEATURE_OFFLINE_OUTBOX && cacheService.canQueue(user.id)) {
         const now = new Date().toISOString();
         const optimistic: MessageWithMeta = {
           id: Crypto.randomUUID(),
@@ -304,12 +326,12 @@ export function useMessages(roomId: string) {
           updated_at: now,
           poll_votes: [],
         };
-        enqueueOptimistic(optimistic);
+        await enqueueOptimistic(optimistic);
         outboxService.poke();
         return;
       }
 
-      const tempId = `temp-${Date.now()}`;
+      const tempId = `temp-${++tempSequence}`;
       const optimistic: MessageWithMeta = {
         id: tempId,
         room_id: roomId,
@@ -341,13 +363,17 @@ export function useMessages(roomId: string) {
           question,
           options
         );
-        replaceOptimisticMessage(tempId, sent);
+        if (useAuthStore.getState().accountVersion === accountVersion) {
+          replaceOptimisticMessage(tempId, sent);
+        }
       } catch (err) {
-        removeMessage(tempId, roomId);
+        if (useAuthStore.getState().accountVersion === accountVersion) {
+          removeMessage(tempId, roomId);
+        }
         throw err;
       }
     },
-    [roomId, user]
+    [roomId, user, accountVersion]
   );
 
   // Optimistic toggle with revert; realtime echo dedups in the store
@@ -438,12 +464,12 @@ export function useMessages(roomId: string) {
     if (!FEATURE_OFFLINE_OUTBOX) return;
     // Media plane owns the retry while any attachment is still un-uploaded
     // (re-drives uploads, not delivery). Returns false → 5A delivery retry.
-    void mediaService.retryMedia(message).then((handled) => {
+    void mediaService.retryMedia(message).then(async (handled) => {
       if (handled) return;
-      enqueueOptimistic(message);
+      await enqueueOptimistic(message);
       outboxService.poke();
-    });
-  }, []);
+    }).catch(() => useChatStore.getState().markMessageFailed(message.id));
+  }, [enqueueOptimistic]);
 
   // Discard a PENDING/FAILED send (§7.4, §11.1): remove it locally (RAM +
   // message row + outbox row). It was never accepted by the server, so there is
@@ -464,7 +490,9 @@ export function useMessages(roomId: string) {
   return {
     messages,
     loading,
-    hasMore,
+    hasMore: hasMore && failedPage === undefined,
+    loadFailed: failedPage !== undefined,
+    retryLoad,
     sendMessage,
     sendAlbum,
     sendPoll,

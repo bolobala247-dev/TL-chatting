@@ -18,6 +18,7 @@ import { mediaService } from "@/src/services/mediaService";
 import { searchIndexer } from "@/src/services/searchIndexer";
 import { prefetchService } from "@/src/services/prefetchService";
 import { ThemeProvider, useTheme, useThemeBootstrap, useThemeColors } from "@/src/theme";
+import { waitForAccountCleanup } from "@/src/stores/authStore";
 import { useAuth } from "@/src/hooks/useAuth";
 import { useNotifications } from "@/src/hooks/useNotifications";
 import { usePresenceHeartbeat } from "@/src/hooks/usePresence";
@@ -33,7 +34,24 @@ export { ErrorBoundary } from "expo-router";
 SplashScreen.preventAutoHideAsync();
 
 function AuthGate() {
-  const { session, initialized } = useAuth();
+  const { session, initialized: restored } = useAuth();
+  const userId = session?.user.id;
+  const [prepared, setPrepared] = useState<string>();
+  const initialized = restored && prepared === userId;
+
+  useEffect(() => {
+    if (!userId) {
+      setPrepared(undefined);
+      return;
+    }
+    let cancelled = false;
+    void waitForAccountCleanup().then(async () => {
+      if (cancelled) return;
+      await databaseService.init(userId);
+      if (!cancelled) setPrepared(userId);
+    });
+    return () => { cancelled = true; };
+  }, [userId]);
   const segments = useSegments();
   const router = useRouter();
   const colors = useThemeColors();
@@ -62,7 +80,7 @@ function AuthGate() {
   // rebuild the outbox schedule and drive any due sends. No-op when the flag is
   // off or the outbox is empty; safe to re-run on session changes.
   useEffect(() => {
-    if (!session || !initialized) return;
+    if (!userId || !initialized) return;
     void outboxService.resume();
     // Media plane restart recovery (Phase 7A §11.2): rebuild the upload
     // schedule from the durable queue right beside the outbox. No-op when the
@@ -76,7 +94,7 @@ function AuthGate() {
     // set so the most-likely-next rooms mount against a warm cache. No-op when
     // FEATURE_INTELLIGENT_PREFETCH is off; fully cancellable, never load-bearing.
     prefetchService.poke("launch");
-  }, [session, initialized]);
+  }, [userId, initialized]);
 
   if (!initialized) {
     return <Spinner fullScreen />;
@@ -127,10 +145,6 @@ export default function RootLayout() {
 
   useEffect(() => {
     initI18n().finally(() => setI18nReady(true));
-    // Local SQLite cache (Phase 2 foundation): open + migrate in the
-    // background. Fire-and-forget — nothing renders from it yet, startup is
-    // never gated on it, and failure just disables the cache tier.
-    void databaseService.init();
   }, []);
 
   useEffect(() => {

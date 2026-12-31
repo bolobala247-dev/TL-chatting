@@ -184,6 +184,8 @@ export const consistencyAuditor = {
       // dangling annotation (its send resolved but RAM was not cleared).
       for (const [id, { roomId, msg }] of ramById) {
         if (msg.outbox_status && !outboxIds.has(id)) {
+          // Albums belong to upload_queue until every object is remote.
+          if ((await cacheService.listUploadsForMessage(id)).length) continue;
           report.ramDangling += 1;
           if (report.issues.length < MAX_ISSUES) {
             report.issues.push({

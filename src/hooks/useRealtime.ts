@@ -61,7 +61,9 @@ async function resolveSenderName(
 }
 
 export function useRealtimeMessages(roomId: string) {
+  const userId = useAuthStore((s) => s.user?.id);
   useEffect(() => {
+    if (!userId || !roomId) return;
     let disposed = false;
     let channel: RealtimeChannel | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -91,6 +93,7 @@ export function useRealtimeMessages(roomId: string) {
             filter: `room_id=eq.${roomId}`,
           },
           (payload) => {
+            if (disposed) return;
             useChatStore.getState().addMessage(payload.new as Message);
           }
         )
@@ -103,6 +106,7 @@ export function useRealtimeMessages(roomId: string) {
             filter: `room_id=eq.${roomId}`,
           },
           (payload) => {
+            if (disposed) return;
             useChatStore.getState().updateMessage(payload.new as Message);
           }
         )
@@ -115,6 +119,7 @@ export function useRealtimeMessages(roomId: string) {
             filter: `room_id=eq.${roomId}`,
           },
           (payload) => {
+            if (disposed) return;
             useChatStore
               .getState()
               .removeMessage((payload.old as any).id, roomId);
@@ -275,7 +280,7 @@ export function useRealtimeMessages(roomId: string) {
       presenceService.detach(roomId);
       if (channel) supabase.removeChannel(channel);
     };
-  }, [roomId]);
+  }, [roomId, userId]);
 }
 
 export function useRealtimeRooms() {
@@ -290,6 +295,7 @@ export function useRealtimeRooms() {
     let hadDrop = false;
 
     const resync = () => {
+      if (disposed) return;
       void useRoomStore.getState().fetchRooms(userId);
     };
 
@@ -313,7 +319,14 @@ export function useRealtimeRooms() {
       prefetchService.poke("wakeup");
     };
 
+    const handleRead = (read: RoomRead) => {
+      if (!disposed && read.user_id === userId && read.last_read_at) {
+        useRoomStore.getState().clearUnread(read.room_id, read.last_read_at);
+      }
+    };
+
     const handleNewMessage = (message: Message) => {
+      if (disposed) return;
       const roomStore = useRoomStore.getState();
 
       // Room not in local state yet (brand-new conversation): full refetch
@@ -321,6 +334,13 @@ export function useRealtimeRooms() {
         resync();
         return;
       }
+
+      // Publish the timestamp before looking up the name. A delayed read
+      // receipt must be compared with this message, not the previous one.
+      const timestamp = message.created_at ?? new Date().toISOString();
+      roomStore.updateRoomLastMessage(
+        message.room_id, message.content, null, timestamp, message.type
+      );
 
       // activeRoomId read at event time to avoid stale-closure increments
       const activeRoomId = useChatStore.getState().activeRoomId;
@@ -331,13 +351,14 @@ export function useRealtimeRooms() {
       void resolveSenderName(message.sender_id, userId)
         .catch(() => null)
         .then((senderName) => {
+          if (disposed || !senderName) return;
           useRoomStore
             .getState()
             .updateRoomLastMessage(
               message.room_id,
               message.content,
               senderName,
-              message.created_at ?? new Date().toISOString(),
+              timestamp,
               message.type
             );
         });
@@ -392,49 +413,17 @@ export function useRealtimeRooms() {
             resync();
           }
         )
+        // Only room_reads is the private read watermark. A participant
+        // UPDATE can be a bookmark or a role change, not a read.
         .on(
           "postgres_changes",
-          {
-            event: "UPDATE",
-            schema: "public",
-            table: "room_participants",
-          },
-          (payload) => {
-            // Only own last_read updates matter: sync read state across
-            // this user's devices without refetching everything
-            const participant = payload.new as RoomParticipant;
-            if (participant.user_id === userId) {
-              useRoomStore.getState().clearUnread(participant.room_id);
-            }
-          }
+          { event: "INSERT", schema: "public", table: "room_reads" },
+          (payload) => handleRead(payload.new as RoomRead)
         )
         .on(
           "postgres_changes",
-          {
-            event: "INSERT",
-            schema: "public",
-            table: "room_reads",
-          },
-          (payload) => {
-            // Private read watermark (always written even when read
-            // receipts are off). RLS limits events to own rows only.
-            useRoomStore
-              .getState()
-              .clearUnread((payload.new as RoomRead).room_id);
-          }
-        )
-        .on(
-          "postgres_changes",
-          {
-            event: "UPDATE",
-            schema: "public",
-            table: "room_reads",
-          },
-          (payload) => {
-            useRoomStore
-              .getState()
-              .clearUnread((payload.new as RoomRead).room_id);
-          }
+          { event: "UPDATE", schema: "public", table: "room_reads" },
+          (payload) => handleRead(payload.new as RoomRead)
         )
         .subscribe((status) => {
           if (disposed) return;
@@ -459,6 +448,7 @@ export function useRealtimeRooms() {
       if (disposed || state !== "active") return;
 
       deltaResync();
+      void syncService.syncNow("active-room");
       if (channel?.state !== "joined") {
         hadDrop = false;
         scheduleReconnect();

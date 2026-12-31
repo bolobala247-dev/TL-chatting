@@ -21,6 +21,7 @@ import type { MessageWithMeta, RoomParticipantWithProfile } from "@/src/types";
 interface MessageListProps {
   messages: MessageWithMeta[];
   loading: boolean;
+  loadFailed?: boolean;
   hasMore: boolean;
   /** Watermarks for receipt ticks; identity changes on realtime updates. */
   participants?: RoomParticipantWithProfile[];
@@ -59,6 +60,7 @@ interface MessageListProps {
 export const MessageList = memo(function MessageList({
   messages,
   loading,
+  loadFailed,
   hasMore,
   participants,
   showPollVoters,
@@ -161,6 +163,7 @@ export const MessageList = memo(function MessageList({
   // FlashList does not support flex styles in contentContainerStyle,
   // so the loading/empty states render outside the list.
   if (messages.length === 0) {
+    if (loadFailed) return null;
     if (loading) {
       return (
         <View className="flex-1 items-center justify-center">

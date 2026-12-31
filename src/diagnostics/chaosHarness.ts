@@ -1,3 +1,4 @@
+import { databaseService } from "@/src/services/databaseService";
 import { diag } from "@/src/lib/diagnostics";
 import { messageService } from "@/src/services/messageService";
 import { outboxService } from "@/src/services/outboxService";
@@ -83,6 +84,9 @@ export const chaosHarness = {
       audit: null,
     };
 
+    // Fault injection replaces the live send transport. Never fabricate an
+    // ACK or park a real user's durable messages.
+    if (!__DEV__ || databaseService.ownerId) return report;
     try {
       diag.setEnabled(true);
 

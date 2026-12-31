@@ -92,7 +92,7 @@ export const ROOMS_SYNC_SCOPE = "@rooms";
 // messages become durable, idempotent, ordered units of work (client-minted
 // UUID, persisted PENDING row + outbox queue, worker-driven delivery).
 // Rollback is flipping this back to false (kill switch).
-export const FEATURE_OFFLINE_OUTBOX = false;
+export const FEATURE_OFFLINE_OUTBOX = true;
 // Bounded exponential backoff for a failing send (per message, persisted in
 // outbox.next_attempt_at → survives restart): 2s,4s,8s,16s,30s,30s.
 export const OUTBOX_RETRY_BASE_MS = 2000;
@@ -132,7 +132,7 @@ export const DIAG_MAX_SERIES = 256;
 // handed to the Phase 5A outbox for delivery. Requires FEATURE_OFFLINE_OUTBOX
 // (delivery rides the outbox); mediaService verifies this at runtime and
 // degrades to legacy when unmet (logged, not thrown). Rollback = flip false.
-export const FEATURE_MEDIA_PIPELINE = false;
+export const FEATURE_MEDIA_PIPELINE = true;
 // Global upload concurrency cap (oldest message first, no per-room seriality).
 export const UPLOAD_MAX_CONCURRENT = 2;
 // Bounded exponential backoff per upload task, persisted in

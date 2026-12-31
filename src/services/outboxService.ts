@@ -4,6 +4,7 @@ import {
   OUTBOX_RETRY_MAX_MS,
   OUTBOX_MAX_ATTEMPTS,
 } from "@/src/lib/constants";
+import { databaseService } from "@/src/services/databaseService";
 import { cacheService } from "@/src/services/cacheService";
 import { messageService } from "@/src/services/messageService";
 import { diag } from "@/src/lib/diagnostics";
@@ -61,9 +62,9 @@ function isPermanent(err: unknown): boolean {
   }
 
   // HTTP status when the error carries one (PostgrestError / fetch wrappers).
-  const status = e?.status ?? e?.statusCode;
+  const status = Number(e?.status ?? e?.statusCode);
   if (typeof status === "number") {
-    if (status === 408 || status === 429) return false; // timeout / rate limit
+    if (status === 401 || status === 408 || status === 429) return false; // timeout / rate limit
     if (status >= 400 && status < 500) return true; // other 4xx → permanent
     return false; // 5xx → transient
   }
@@ -93,6 +94,8 @@ async function attemptSend(item: OutboxItem): Promise<SendOutcome> {
 
   // Single-flight guard: treat an already-in-flight id as still blocking its
   // room (do not double-send). The `draining` coalescing makes this rare.
+  const repos = databaseService.repositories;
+  if (!repos || databaseService.ownerId !== message.sender_id) return { kind: "failed" };
   if (inFlight.has(message.id)) {
     diag.count("outbox.inflight_collision", 1);
     return { kind: "retry", nextAtMs: Date.now() };
@@ -125,12 +128,20 @@ async function attemptSend(item: OutboxItem): Promise<SendOutcome> {
     // ACK (§4.2): durable txn first (adopt server row → status=sent, delete
     // outbox, advance the messages cursor), then the RAM promotion. Both keyed
     // by id → idempotent against a realtime echo that raced ahead (§4.3).
+    if (repos !== databaseService.repositories) return { kind: "failed" };
+    if (row.id !== message.id || row.sender_id !== message.sender_id || row.room_id !== message.room_id) {
+      throw Object.assign(new Error("Unexpected send receipt"), { status: 409 });
+    }
     await cacheService.markOutboxSent(message.id, row);
     useChatStore.getState().markMessageSent(row);
     diag.count("outbox.sent", 1);
     diag.observe("outbox.send.ms", Date.now() - startedAt);
     return { kind: "sent" };
   } catch (err) {
+    if (repos !== databaseService.repositories) return { kind: "failed" };
+    // Realtime can confirm the same UUID before the HTTP request times out.
+    const live = useChatStore.getState().messages[message.room_id]?.find(m => m.id === message.id);
+    if (live && !live.outbox_status) return { kind: "sent" };
     return handleSendError(item, err);
   } finally {
     // Cleared only after the ACK txn commits (or the failure is recorded), so a
@@ -318,7 +329,7 @@ export const outboxService = {
    * (failed) rows untouched. Awaited by bootstrap; safe to call repeatedly.
    */
   async resume(): Promise<void> {
-    if (!FEATURE_OFFLINE_OUTBOX) return;
+    if (!FEATURE_OFFLINE_OUTBOX || !databaseService.isReady) return;
     await drain();
   },
 
@@ -327,7 +338,7 @@ export const outboxService = {
    * Fire-and-forget; coalesced with any in-flight pass.
    */
   poke(): void {
-    if (!FEATURE_OFFLINE_OUTBOX) return;
+    if (!FEATURE_OFFLINE_OUTBOX || !databaseService.isReady) return;
     void drain();
   },
 };

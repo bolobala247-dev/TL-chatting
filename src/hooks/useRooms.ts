@@ -1,10 +1,9 @@
 import { useEffect, useCallback } from "react";
 import { useAuthStore } from "@/src/stores/authStore";
 import { useRoomStore } from "@/src/stores/roomStore";
-import { syncService } from "@/src/services/syncService";
 
 export function useRooms() {
-  const user = useAuthStore((s) => s.user);
+  const userId = useAuthStore((s) => s.user?.id);
   // Individual selectors (not a whole-store destructure) so consumers only
   // re-render when a selected field actually changes
   const rooms = useRoomStore((s) => s.rooms);
@@ -12,20 +11,13 @@ export function useRooms() {
   const error = useRoomStore((s) => s.error);
   const fetchRooms = useRoomStore((s) => s.fetchRooms);
 
-  useEffect(() => {
-    if (user) {
-      // First mount / login → full pull (lane 4, seeds the room-list cursor)
-      fetchRooms(user.id);
-    }
-  }, [user]);
-
-  // Pull-to-refresh: room-list delta when the flag is on (§10.4); flag-off
-  // delegates to the exact fetchRooms full pull used before.
+  // Manual refresh must reconcile removed memberships as well as new rooms.
+  // Token refreshes keep the same user id and need no extra list request.
   const refresh = useCallback(() => {
-    if (user) {
-      void syncService.syncNow("rooms");
-    }
-  }, [user]);
+    if (userId) void fetchRooms(userId);
+  }, [userId, fetchRooms]);
+
+  useEffect(refresh, [refresh]);
 
   return { rooms, loading, error, refresh };
 }

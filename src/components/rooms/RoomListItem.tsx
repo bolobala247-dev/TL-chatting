@@ -8,7 +8,8 @@ import i18n from "@/src/i18n";
 import { Avatar } from "@/src/components/ui/Avatar";
 import { Badge } from "@/src/components/ui/Badge";
 import { Icon } from "@/src/components/ui/Icon";
-import { useDraftStore } from "@/src/stores/draftStore";
+import { useAuthStore } from "@/src/stores/authStore";
+import { draftKey, useDraftStore } from "@/src/stores/draftStore";
 import { prefetchService } from "@/src/services/prefetchService";
 import type { RoomWithLastMessage } from "@/src/types";
 
@@ -51,7 +52,11 @@ export const RoomListItem = memo(function RoomListItem({
   onTogglePin,
 }: RoomListItemProps) {
   const { t } = useTranslation("chat");
-  const draft = useDraftStore((s) => s.drafts[room.room_id]?.text);
+  const userId = useAuthStore((s) => s.user?.id);
+  const key = userId && draftKey(userId, room.room_id);
+  const draft = useDraftStore((s) =>
+    key ? s.drafts[key]?.text ?? s.failed[key]?.[0] : undefined
+  );
   const swipeRef = useRef<SwipeableMethods>(null);
   const hasUnread = room.unread_count > 0;
   const isBookmarked = !!room.bookmarked_at;

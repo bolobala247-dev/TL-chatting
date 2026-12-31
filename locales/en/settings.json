@@ -84,7 +84,7 @@
     "email": "Email",
     "signOut": "Sign out",
     "signOutConfirmTitle": "Sign out",
-    "signOutConfirmMessage": "Are you sure you want to sign out?",
+    "signOutConfirmMessage": "Signing out removes unsent messages and pending uploads on this device. Continue?",
     "signOutFailed": "Couldn't sign out, please try again"
   }
 }

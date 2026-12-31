@@ -2,13 +2,11 @@ import { useEffect } from "react";
 import { useAuthStore } from "@/src/stores/authStore";
 
 export function useAuth() {
-  const { initialize, initialized } = useAuthStore();
+  const initialize = useAuthStore((s) => s.initialize);
+  const initialized = useAuthStore((s) => s.initialized);
+  const session = useAuthStore((s) => s.session);
 
-  useEffect(() => {
-    if (!initialized) {
-      initialize();
-    }
-  }, [initialized, initialize]);
+  useEffect(initialize, [initialize]);
 
-  return useAuthStore();
+  return { initialized, session };
 }
