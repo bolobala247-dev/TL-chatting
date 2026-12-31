@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import { AppState } from "react-native";
+import { FEATURE_USER_BROADCAST } from "@/src/lib/constants";
 import { supabase } from "@/src/lib/supabase";
 import { useChatStore } from "@/src/stores/chatStore";
 import { useRoomStore } from "@/src/stores/roomStore";
@@ -14,6 +15,7 @@ import type { RealtimeChannel } from "@supabase/supabase-js";
 import type {
   Message,
   MessageReaction,
+  MessageRecall,
   PollVote,
   RoomParticipant,
   RoomRead,
@@ -291,13 +293,15 @@ export function useRealtimeRooms() {
   useEffect(() => {
     if (!userId) return;
 
+    const version = useAuthStore.getState().accountVersion;
     let disposed = false;
+    const isCurrent = () => !disposed && useAuthStore.getState().accountVersion === version;
     let channel: RealtimeChannel | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
     let hadDrop = false;
 
     const resync = () => {
-      if (disposed) return;
+      if (!isCurrent()) return;
       void useRoomStore.getState().fetchRooms(userId);
     };
 
@@ -322,13 +326,16 @@ export function useRealtimeRooms() {
     };
 
     const handleRead = (read: RoomRead) => {
-      if (!disposed && read.user_id === userId && read.last_read_at) {
+      if (isCurrent() && read.user_id === userId && read.last_read_at) {
         useRoomStore.getState().clearUnread(read.room_id, read.last_read_at);
       }
     };
 
-    const handleNewMessage = (message: Message) => {
-      if (disposed) return;
+    const handleNewMessage = (
+      message: Pick<Message, "room_id" | "content" | "sender_id" | "type" | "created_at">,
+      senderName: string | null = null
+    ) => {
+      if (!isCurrent()) return;
       const roomStore = useRoomStore.getState();
 
       // Room not in local state yet (brand-new conversation): full refetch
@@ -341,7 +348,7 @@ export function useRealtimeRooms() {
       // receipt must be compared with this message, not the previous one.
       const timestamp = message.created_at ?? new Date().toISOString();
       roomStore.updateRoomLastMessage(
-        message.room_id, message.content, null, timestamp, message.type
+        message.room_id, message.content, senderName, timestamp, message.type
       );
 
       // activeRoomId read at event time to avoid stale-closure increments
@@ -350,10 +357,11 @@ export function useRealtimeRooms() {
         roomStore.incrementUnread(message.room_id);
       }
 
+      if (FEATURE_USER_BROADCAST) return;
       void resolveSenderName(message.sender_id, userId)
         .catch(() => null)
         .then((senderName) => {
-          if (disposed || !senderName) return;
+          if (!isCurrent() || !senderName) return;
           useRoomStore
             .getState()
             .updateRoomLastMessage(
@@ -367,19 +375,20 @@ export function useRealtimeRooms() {
     };
 
     const scheduleReconnect = () => {
-      if (disposed) return;
+      if (!isCurrent()) return;
       clearTimeout(retryTimer);
-      retryTimer = setTimeout(() => {
-        if (disposed) return;
-        if (channel) supabase.removeChannel(channel);
+      retryTimer = setTimeout(async () => {
+        if (!isCurrent() || !channel) return;
+        // Supabase reuses a channel with the same topic until removal finishes.
+        const previous = channel;
+        channel = null;
+        await supabase.removeChannel(previous);
         connect();
       }, RESUBSCRIBE_DELAY_MS);
     };
 
-    const connect = () => {
-      if (disposed) return;
-
-      channel = supabase
+    const legacyChannel = () =>
+      supabase
         .channel("global:messages")
         .on(
           "postgres_changes",
@@ -399,7 +408,7 @@ export function useRealtimeRooms() {
             const message = payload.new as Message;
             const chat = useChatStore.getState();
             // Active room already receives its own filtered UPDATE stream.
-            if (!disposed && message.deleted_at && chat.activeRoomId !== message.room_id) {
+            if (isCurrent() && message.deleted_at && chat.activeRoomId !== message.room_id) {
               chat.updateMessage(message);
             }
           }
@@ -438,30 +447,64 @@ export function useRealtimeRooms() {
           "postgres_changes",
           { event: "UPDATE", schema: "public", table: "room_reads" },
           (payload) => handleRead(payload.new as RoomRead)
-        )
-        .subscribe((status) => {
-          if (disposed) return;
+        );
 
-          if (status === "SUBSCRIBED") {
-            connectivity.setSocketDown(false);
-            if (hadDrop) {
-              // Recover unread counts / last messages missed while offline
-              hadDrop = false;
-              deltaResync();
-            }
-          } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
-            connectivity.setSocketDown(true);
-            hadDrop = true;
-            scheduleReconnect();
+    const privateChannel = () => {
+      const feed = supabase.channel(`user:${userId}`, { config: { private: true } });
+      const live = () => isCurrent() && channel === feed;
+      return feed
+        .on("broadcast", { event: "new_message" }, ({ payload }) => {
+          if (live()) handleNewMessage(payload, payload.sender_name);
+        })
+        .on("broadcast", { event: "message_recalled" }, ({ payload }) => {
+          if (!live()) return;
+          const recall: MessageRecall = payload;
+          useChatStore.getState().applyRecall(recall);
+          const rooms = useRoomStore.getState();
+          const room = rooms.rooms.find(r => r.room_id === recall.room_id);
+          if (room && recall.created_at && room.last_message_at === recall.created_at) {
+            rooms.updateRoomLastMessage(room.room_id, null, room.last_message_sender,
+              recall.created_at, room.last_message_type);
           }
+        })
+        .on("broadcast", { event: "read_advanced" }, ({ payload }) => {
+          if (live() && payload.last_read_at) {
+            useRoomStore.getState().clearUnread(payload.room_id, payload.last_read_at);
+          }
+        })
+        .on("broadcast", { event: "membership_changed" }, () => {
+          if (live()) resync();
         });
+    };
+
+    const connect = () => {
+      if (!isCurrent()) return;
+      const feed = FEATURE_USER_BROADCAST ? privateChannel() : legacyChannel();
+      channel = feed;
+      feed.subscribe((status) => {
+        if (!isCurrent() || channel !== feed) return;
+
+        if (status === "SUBSCRIBED") {
+          clearTimeout(retryTimer);
+          connectivity.setSocketDown(false);
+          if (hadDrop) {
+            // Recover unread counts / last messages missed while offline
+            hadDrop = false;
+            deltaResync();
+          }
+        } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+          connectivity.setSocketDown(true);
+          hadDrop = true;
+          scheduleReconnect();
+        }
+      });
     };
 
     connect();
 
     // Android tears the socket down in background: resync on foreground
     const appStateSub = AppState.addEventListener("change", (state) => {
-      if (disposed || state !== "active") return;
+      if (!isCurrent() || state !== "active") return;
 
       deltaResync();
       void syncService.syncNow("active-room");

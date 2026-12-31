@@ -1099,3 +1099,165 @@ test("Wave 3: presence requires confirmed everyone, revokes immediately and igno
   assert.equal(usePresenceStore.getState().statusOf("B"), "offline");
   assert.equal(tracks.length, 2);
 });
+
+function roomFeed(enabled) {
+  const state = stores();
+  const auth = { user: { id: "me" }, accountVersion: 0 };
+  const channels = [], removed = [], sockets = [], sync = [], queries = [], fetches = [];
+  let cleanup, foreground;
+  state.roomService.getUserRooms = async id => { fetches.push(id); return [room("room")]; };
+  state.list().applyRoomsDelta([room("room")]);
+  const supabase = {
+    from(table) { queries.push(table); throw Error("unexpected lookup"); },
+    removeChannel(feed) { removed.push(feed); },
+    channel(topic, options) {
+      const feed = {
+        topic, options, handlers: new Map(), state: "joined",
+        on(kind, filter, fn) {
+          this.handlers.set([kind, filter.event, filter.table].join("/"), fn);
+          return this;
+        },
+        subscribe(fn) { this.status = fn; return this; },
+        emit(event, payload) { this.handlers.get("broadcast/" + event + "/")({ payload }); },
+      };
+      channels.push(feed);
+      return feed;
+    },
+  };
+  const { useRealtimeRooms } = load("hooks/useRealtime", {
+    react: { useEffect(fn) { cleanup = fn(); } },
+    "react-native": { AppState: { addEventListener(_, fn) {
+      foreground = fn;
+      return { remove() { foreground = undefined; } };
+    } } },
+    "@/src/lib/constants": { ...constants, FEATURE_USER_BROADCAST: enabled },
+    "@/src/lib/supabase": { supabase },
+    "@/src/stores/authStore": { useAuthStore: Object.assign(fn => fn(auth), { getState: () => auth }) },
+    "@/src/stores/chatStore": { useChatStore: { getState: state.chat } },
+    "@/src/stores/roomStore": { useRoomStore: { getState: state.list } },
+    "@/src/services/connectivity": { connectivity: { setSocketDown: down => sockets.push(down) } },
+    "@/src/services/syncService": { syncService: { syncNow: key => sync.push(key) } },
+    "@/src/services/outboxService": { outboxService: { poke() {} } },
+    "@/src/services/mediaService": { mediaService: { poke() {} } },
+    "@/src/services/prefetchService": { prefetchService: { poke() {} } },
+    "@/src/services/presenceService": {},
+  });
+  useRealtimeRooms();
+  return { ...state, auth, channels, removed, sockets, sync, queries, fetches,
+    mount: useRealtimeRooms, cleanup: () => cleanup(), foreground: () => foreground("active") };
+}
+
+test("private feed uses joined names, private read watermarks and full membership sync", async () => {
+  const h = roomFeed(true);
+  const [feed] = h.channels;
+  assert.equal(h.channels.length, 1);
+  assert.equal(feed.topic, "user:me");
+  assert.deepEqual(feed.options, { config: { private: true } });
+  assert.equal(feed.handlers.size, 4);
+  const preview = () => h.list().rooms[0];
+  const event = { room_id: "room", message_id: "m", sender_id: "peer", sender_name: "Alice",
+    content: "hello", type: "text", created_at: row("m", 2).created_at };
+  feed.emit("new_message", event);
+  assert.equal(preview().last_message_sender, "Alice");
+  assert.equal(preview().unread_count, 2);
+  feed.emit("read_advanced", { room_id: "room", last_read_at: row("m").created_at });
+  assert.equal(preview().unread_count, 2);
+  feed.emit("read_advanced", { room_id: "room", last_read_at: event.created_at });
+  assert.equal(preview().unread_count, 0);
+  feed.emit("new_message", { ...event, message_id: "own", sender_id: "me", sender_name: null });
+  assert.equal(preview().unread_count, 0);
+  assert.deepEqual(h.queries, []);
+  feed.emit("membership_changed", { room_id: "room", operation: "DELETE" });
+  await Promise.resolve();
+  assert.deepEqual(h.fetches, ["me"]);
+  h.cleanup();
+});
+
+test("private recall patches live, detached history, disk-only messages and search", async t => {
+  const h = roomFeed(true);
+  const [feed] = h.channels;
+  const { repositories } = await testDatabase(t);
+  const { messages, rooms } = repositories;
+  const m = { ...row("m"), sender_id: "peer", type: "text", content: "secret", media_url: null,
+    reply_to: null, thread_id: null, deleted_at: null, deleted_by: null, updated_at: null,
+    pinned_at: null, pinned_by: null };
+  const old = { ...m, ...row("old", 0) };
+  await rooms.replaceAll([{ ...room("room"), last_message_content: m.content, last_message_at: m.created_at }]);
+  await messages.upsertMany([m, old]);
+  const mocks = {
+    "@/src/lib/constants": constants,
+    "@/src/services/databaseService": { databaseService: { repositories } },
+    "@/src/lib/diagnostics": { diag: { count() {}, observe() {}, event() {}, enabled: () => false } },
+  };
+  const { searchIndexer } = load("services/searchIndexer", mocks);
+  await searchIndexer.repair();
+  assert.equal(await repositories.search.count(), 2);
+  const { cacheService } = load("services/cacheService", { ...mocks,
+    "@/src/services/searchIndexer": { searchIndexer }, "@/src/db/repositories/merge": { mergeMessageWindow } });
+  h.cacheService.recallMessage = cacheService.recallMessage;
+  let write;
+  const recall = messages.recall;
+  messages.recall = event => (write = recall(event));
+  h.chat().setRoomMessages("room", [m]);
+  h.chat().setHistory("room", [m]);
+  feed.emit("new_message", { ...m, message_id: "m", sender_name: "Alice" });
+  for (const target of [old, m]) {
+    feed.emit("message_recalled", { room_id: "room", message_id: target.id, created_at: target.created_at,
+      deleted_at: "2026-02-01", deleted_by: "peer", updated_at: "2026-02-01" });
+    await write;
+    assert.equal(h.list().rooms[0].last_message_content, target === old ? "secret" : null);
+  }
+  await messages.upsertMany([old, m]);
+  const disk = await messages.getPageByRoom("room", 5);
+  assert.equal(disk.length, 2);
+  for (const msg of [...disk, h.chat().messages.room[0], h.chat().history.room[0]]) {
+    assert.equal(msg.deleted_at, "2026-02-01");
+    assert.equal(msg.sender_id, "peer");
+    assert.equal(msg.content, null);
+  }
+  assert.equal((await rooms.getAll())[0].last_message_content, null);
+  assert.equal(await repositories.search.count(), 0);
+  h.cleanup();
+});
+
+test("private feed recovers after drops and ignores callbacks across account changes", () => {
+  const h = roomFeed(true);
+  const [first] = h.channels;
+  first.status("CHANNEL_ERROR");
+  first.status("SUBSCRIBED");
+  h.foreground();
+  assert.deepEqual(h.sockets, [true, false]);
+  assert.deepEqual(h.sync, ["rooms", "rooms", "active-room"]);
+  h.auth.user = { id: "second" };
+  h.auth.accountVersion++;
+  first.emit("membership_changed", {});
+  h.cleanup();
+  h.mount();
+  first.emit("membership_changed", {});
+  first.status("TIMED_OUT");
+  assert.deepEqual(h.fetches, []);
+  assert.equal(h.channels[1].topic, "user:second");
+  h.cleanup();
+  assert.deepEqual(h.removed, h.channels);
+  const fallback = roomFeed(false);
+  assert.equal(fallback.channels[0].topic, "global:messages");
+  assert.ok(fallback.channels[0].handlers.has("postgres_changes/UPDATE/messages"));
+  fallback.cleanup();
+});
+
+test("a timed out feed is removed before subscribing to the same topic again", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const h = roomFeed(true);
+  const [first] = h.channels;
+  first.status("TIMED_OUT");
+  t.mock.timers.tick(3000);
+  assert.deepEqual(h.removed, [first]);
+  await Promise.resolve();
+  const second = h.channels[1];
+  assert.equal(second.topic, first.topic);
+  first.emit("membership_changed", {});
+  assert.deepEqual(h.fetches, []);
+  second.status("SUBSCRIBED");
+  assert.deepEqual(h.sync, ["rooms"]);
+  h.cleanup();
+});

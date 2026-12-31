@@ -1,5 +1,6 @@
 import type {
   MessageAttachment,
+  MessageRecall,
   MessageWithMeta,
   OutboxItem,
   RoomParticipantWithProfile,
@@ -30,6 +31,7 @@ import type {
 export interface MessageRepository {
   /** Insert-or-replace by message id (idempotent batch write). */
   upsertMany(messages: MessageWithMeta[]): Promise<void>;
+  recall(event: MessageRecall): Promise<void>;
   /**
    * Replace the newest cached window with a fresh page-1 result: drops
    * cached rows at/after the batch's oldest created_at (so server-side

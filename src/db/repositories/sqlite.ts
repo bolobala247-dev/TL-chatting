@@ -256,6 +256,27 @@ function createMessageRepository(db: SQLiteDatabase): MessageRepository {
       );
     },
 
+    async recall(event) {
+      // A background room may only exist on disk. Keep the tombstone so a
+      // delayed upsert cannot restore the message or its search document.
+      await db.withExclusiveTransactionAsync(async (txn) => {
+        await txn.runAsync(
+          `UPDATE messages SET content = NULL, media_url = NULL, attachments = NULL,
+             metadata = NULL, deleted_at = ?, deleted_by = ?, updated_at = ?
+           WHERE room_id = ? AND id = ?`,
+          [event.deleted_at, event.deleted_by, event.updated_at, event.room_id, event.message_id]
+        );
+        await txn.runAsync("DELETE FROM search_index WHERE room_id = ? AND message_id = ?",
+          [event.room_id, event.message_id]);
+        if (event.created_at) {
+          await txn.runAsync(
+            "UPDATE rooms SET payload = json_set(payload, '$.last_message_content', NULL) WHERE room_id = ? AND last_message_at = ?",
+            [event.room_id, event.created_at]
+          );
+        }
+      });
+    },
+
     async deleteById(messageId) {
       await db.runAsync("DELETE FROM messages WHERE id = ?", [messageId]);
     },

@@ -3,6 +3,7 @@ import { Image } from "expo-image";
 import type {
   Message,
   MessageAttachment,
+  MessageRecall,
   MessageWithMeta,
   RoomParticipant,
   RoomParticipantWithProfile,
@@ -45,6 +46,7 @@ interface ChatState {
   fetchMessages: (roomId: string, cursor?: string) => Promise<void>;
   addMessage: (message: Message) => void;
   updateMessage: (message: Message) => void;
+  applyRecall: (event: MessageRecall) => void;
   removeMessage: (messageId: string, roomId: string) => void;
   addOptimisticMessage: (message: MessageWithMeta) => void;
   replaceOptimisticMessage: (tempId: string, message: Message) => void;
@@ -384,6 +386,18 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // Write-through: realtime inserts survive restarts even for rooms
     // that were never opened in this session
     cacheService.saveMessages([message]);
+  },
+
+  applyRecall: (event) => {
+    const { room_id, message_id, deleted_at, deleted_by, updated_at } = event;
+    if (get().messages[room_id]?.some(m => m.id === message_id)) {
+      noteChange(room_id, message_id, "update");
+    }
+    set(state => withPatchedMessage(state, room_id, message_id, m => ({
+      ...m, deleted_at, deleted_by, updated_at,
+      content: null, attachments: null, metadata: null, media_url: null,
+    })));
+    cacheService.recallMessage(event);
   },
 
   updateMessage: (message) => {

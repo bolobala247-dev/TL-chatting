@@ -4,6 +4,7 @@ import { mergeMessageWindow } from "@/src/db/repositories/merge";
 import { diag } from "@/src/lib/diagnostics";
 import type {
   MessageAttachment,
+  MessageRecall,
   MessageWithMeta,
   OutboxItem,
   RoomWithLastMessage,
@@ -178,6 +179,11 @@ export const cacheService = {
         }
       })
       .catch((err) => console.error("[cacheService] saveMessages", err));
+  },
+
+  recallMessage(event: MessageRecall): void {
+    void databaseService.repositories?.messages.recall(event)
+      .catch((err) => console.error("[cacheService] recallMessage", err));
   },
 
   /** Remove one message from the cache (hard delete / undo send). */

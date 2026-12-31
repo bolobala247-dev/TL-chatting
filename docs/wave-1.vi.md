@@ -82,3 +82,19 @@ Chỉ nên có một chữ ký gửi 9 tham số. Kiểu sinh tự động hiệ
 ## Tiêu chí phát hành và quay lui
 
 Chỉ mở rộng khi cả hai thiết bị và web đạt các ca tương ứng, không mất tin đã ghi bền, không trùng UUID, không gửi nhầm tài khoản, không còn ảnh cục bộ trong dữ liệu từ xa. Nếu lỗi, dừng phân phối. Với lỗi album đơn lẻ, tắt FEATURE_MEDIA_PIPELINE trước. Với lỗi hàng đợi, tắt cả hai cờ và dựng lại. Trước khi chuyển bản cần xử lý các tin chờ trên bản còn bật cờ vì tắt worker sẽ tạm ngừng xử lý. Không gỡ ứng dụng, xóa SQLite hoặc hạ migration chỉ để tắt cờ.
+
+## Đợt 4 — Private Broadcast cho danh sách phòng
+
+### Triển khai theo thứ tự
+
+1. Xác nhận đúng dự án Supabase thử nghiệm. Kiểm tra Realtime hỗ trợ Private Channels, RLS đã bật trên `realtime.messages`, có `realtime.topic()` và `realtime.send(jsonb,text,text,boolean)`. Rà soát các policy tùy chỉnh để tránh cấp quyền đọc hoặc gửi rộng cho `user:*`. Giữ các kênh công khai hiện dùng cho phòng và bản cũ hoạt động.
+2. Giữ cờ tắt. Áp dụng `supabase/migrations/20260812060505_user_broadcast.sql` sau `20260812060504_room_list_access.sql` bằng Supabase CLI hoặc SQL Editor. Migration cũng sửa cách tách UUID trong hai policy cuộc gọi. Kiểm tra bốn trigger đã bật và policy `user_broadcast_read` có hiệu lực. Không gỡ publication cũ.
+3. Đăng nhập A và B bằng JWT người dùng. Kiểm tra A đăng ký được kênh riêng `user:<UUID A>`, bị từ chối trên `user:<UUID B>` và không thể tự phát sự kiện lên kênh riêng. Kiểm tra gọi thoại và video giữa A và B, tài khoản C không thể vào kênh gọi của họ.
+4. Đặt `EXPO_PUBLIC_FEATURE_USER_BROADCAST=true` trong môi trường build thử nghiệm, khởi động lại Metro hoặc build và phân phối lại bundle. Expo nhúng biến này lúc tạo bundle. Mỗi client chỉ dùng một nguồn cho danh sách phòng. Dùng hai bản bật và tắt cờ trên hai thiết bị cùng tài khoản để đối chiếu trong một phiên bản phát hành.
+
+### Kiểm tra trước khi mở rộng
+
+- Gửi từ B khi A ở danh sách phòng. So sánh tên, nội dung, thời gian và số chưa đọc trên hai máy A. Bản bật cờ không đăng ký `global:messages` và không truy vấn `profiles` theo từng tin. Máy khác của B cập nhật tin vừa gửi và không tăng số chưa đọc.
+- Thu hồi tin cuối rồi thử với tin cũ. Kiểm tra xem trước, lịch sử và tìm kiếm cục bộ sau khi mở lại app. Đọc trên một máy A, máy còn lại chỉ xóa số chưa đọc khi mốc đọc bao phủ tin cuối. Thêm hoặc xóa A khỏi nhóm và kiểm tra danh sách tải lại.
+- Ngắt mạng, gửi thêm tin, mở mạng và đưa app từ nền lên. Kiểm tra cả danh sách và phòng đang mở. Đổi tài khoản và xác nhận kênh cũ đã rời. Theo dõi lỗi đăng ký, cảnh báo `User broadcast failed`, độ trễ ghi và lượng sự kiện theo số thành viên. Ghi tin thành công chưa chứng minh sự kiện đã được phát.
+- Chỉ sau khi đạt các ca trên mới lặp lại thứ tự SQL trước, bundle sau trên production. Để quay lui, bỏ biến hoặc đặt `false`, dựng và phân phối lại bundle. Giữ trigger cho đến khi không còn client cần kênh riêng.

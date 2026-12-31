@@ -71,6 +71,9 @@ export const WEB_PUSH_VAPID_PUBLIC_KEY =
 // fetch (reconnect → fetchMessages, foreground → fetchRooms), so behavior is
 // byte-identical to today. Rollback is flipping this back to false.
 export const FEATURE_DELTA_SYNC = true;
+
+// Enable only after 20260812060505_user_broadcast.sql is deployed.
+export const FEATURE_USER_BROADCAST = process.env.EXPO_PUBLIC_FEATURE_USER_BROADCAST === "true";
 // A delta that returns this many rows is treated as "history diverged": we
 // stop stitching and fall back to a fresh page-1 fetch (gap-overflow guard).
 export const DELTA_SYNC_LIMIT = 200;

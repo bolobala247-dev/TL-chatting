@@ -13,6 +13,10 @@ export type Profile = Tables<"profiles">;
 export type Room = Tables<"rooms">;
 export type RoomParticipant = Tables<"room_participants">;
 export type Message = Tables<"messages">;
+export type MessageRecall = Pick<Message, "room_id" | "deleted_by" | "updated_at" | "created_at"> & {
+  message_id: string;
+  deleted_at: string;
+};
 export type PushToken = Tables<"push_tokens">;
 export type SavedMessage = Tables<"saved_messages">;
 export type ScheduledMessage = Tables<"scheduled_messages">;
