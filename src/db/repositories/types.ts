@@ -49,6 +49,7 @@ export interface MessageRepository {
     limit: number,
     before?: string
   ): Promise<MessageWithMeta[]>;
+  getTimestamp(roomId: string, id: string): Promise<string | undefined>;
   /**
    * A window centered on a message time (Phase 9 §3.3): up to `radius` rows
    * at-or-before `around` (includes the anchor) plus up to `radius` rows after

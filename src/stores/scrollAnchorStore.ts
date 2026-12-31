@@ -27,6 +27,8 @@ export interface ScrollAnchor {
 }
 
 interface AnchorState {
+  ownerId: string | null;
+  setOwner: (ownerId: string | null) => void;
   anchors: Record<string, ScrollAnchor>;
   // Upsert one room's anchor (no-op when nothing meaningful changed).
   setAnchor: (anchor: ScrollAnchor) => void;
@@ -61,18 +63,26 @@ export function isRestorable(anchor: ScrollAnchor | undefined): anchor is Scroll
 // synced (reading position is inherently per-device). Mirrors draftStore. This
 // is disposable UI state — never a source of truth; losing it just means the
 // room opens at the bottom. Wiped with everything else on logout.
+let signedOut = false;
 export const useScrollAnchorStore = create<AnchorState>()(
   persist(
     (set, get) => ({
+      ownerId: null,
+      setOwner: ownerId => {
+        signedOut = ownerId === null;
+        if (get().ownerId !== ownerId) set({ ownerId, anchors: {} });
+      },
       anchors: {},
 
       setAnchor: (anchor) => {
+        if (!get().ownerId) return;
         set((state) => {
           if (isSameAnchor(state.anchors[anchor.roomId], anchor)) return state;
           return {
             anchors: { ...state.anchors, [anchor.roomId]: anchor },
           };
         });
+        get().pruneAnchors();
       },
 
       clearAnchor: (roomId) => {
@@ -107,7 +117,13 @@ export const useScrollAnchorStore = create<AnchorState>()(
       version: ANCHOR_SCHEMA_VERSION,
       // Anchors are disposable — never worth migrating. Any unknown version
       // (schema change / corrupt blob) starts fresh at the bottom (§10).
-      migrate: () => ({ anchors: {} }),
+      migrate: () => ({ ownerId: null, anchors: {} }),
+      merge: (saved, current) => {
+        const data = saved as Partial<AnchorState> | undefined;
+        // Ignore legacy unowned anchors and late hydration for a different user.
+        if (signedOut || !data?.ownerId || (current.ownerId && current.ownerId !== data.ownerId)) return current;
+        return { ...current, ownerId: data.ownerId, anchors: { ...data.anchors, ...current.anchors } };
+      },
     }
   )
 );

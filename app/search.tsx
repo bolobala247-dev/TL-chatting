@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { View, Text, Pressable, useWindowDimensions } from "react-native";
-import { useRouter } from "expo-router";
+import { useFocusEffect, useRouter } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { FlashList } from "@shopify/flash-list";
 import { Image } from "expo-image";
@@ -8,6 +8,7 @@ import { useTranslation } from "react-i18next";
 import { searchService } from "@/src/services/searchService";
 import { profileService } from "@/src/services/profileService";
 import { roomService } from "@/src/services/roomService";
+import { useConnectivity } from "@/src/hooks/useConnectivity";
 import { useAuthStore } from "@/src/stores/authStore";
 import { SEARCH_DEBOUNCE_MS, SEARCH_PAGE_SIZE } from "@/src/lib/constants";
 import { Avatar } from "@/src/components/ui/Avatar";
@@ -44,6 +45,7 @@ export default function GlobalSearchScreen() {
   const { width } = useWindowDimensions();
   const user = useAuthStore((s) => s.user);
 
+  const { isOnline } = useConnectivity();
   const [tab, setTab] = useState<SearchTab>("all");
   const [query, setQuery] = useState("");
   const [messages, setMessages] = useState<MessageSearchResult[]>([]);
@@ -60,13 +62,14 @@ export default function GlobalSearchScreen() {
   const isMediaTab = tab === "image" || tab === "file" || tab === "link";
   const canSearch = isMediaTab || trimmed.length > 0;
 
-  useEffect(() => {
+  useFocusEffect(useCallback(() => {
     const requestId = ++requestIdRef.current;
 
+    setMessages([]);
+    setUsers([]);
+    setError("");
+    setHasMore(false);
     if (!canSearch || !user) {
-      setMessages([]);
-      setUsers([]);
-      setHasMore(false);
       setLoading(false);
       return;
     }
@@ -82,10 +85,17 @@ export default function GlobalSearchScreen() {
 
         const [messageRows, userRows] = await Promise.all([
           wantMessages
-            ? searchService.searchMessages(trimmed, kind)
+            ? searchService.searchMessages(trimmed, kind, {
+                onLocal: rows => {
+                  if (requestId === requestIdRef.current) setMessages(rows);
+                },
+              })
             : Promise.resolve([]),
-          wantUsers
-            ? profileService.searchUsers(trimmed, user.id)
+          wantUsers && isOnline
+            ? profileService.searchUsers(trimmed, user.id).catch(error => {
+                if (!wantMessages) throw error;
+                return [];
+              })
             : Promise.resolve([]),
         ]);
 
@@ -103,9 +113,11 @@ export default function GlobalSearchScreen() {
       }
     }, SEARCH_DEBOUNCE_MS);
 
-    return () => clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [trimmed, tab, user?.id]);
+    return () => {
+      requestIdRef.current++;
+      clearTimeout(timer);
+    };
+  }, [trimmed, tab, user?.id, isOnline, t]));
 
   const handleLoadMore = useCallback(async () => {
     if (loading || !hasMore || messages.length === 0 || tab === "user") return;
@@ -115,16 +127,22 @@ export default function GlobalSearchScreen() {
       ? (tab as MessageSearchKind)
       : "message";
     const oldest = messages[messages.length - 1];
+    setLoading(true);
 
     try {
       const rows = await searchService.searchMessages(trimmed, kind, {
         before: oldest.created_at,
       });
       if (requestId !== requestIdRef.current) return;
-      setMessages((prev) => [...prev, ...rows]);
+      setMessages(prev => {
+        const seen = new Set(prev.map(row => row.id));
+        return [...prev, ...rows.filter(row => !seen.has(row.id))];
+      });
       setHasMore(rows.length >= SEARCH_PAGE_SIZE);
     } catch (err: unknown) {
       console.error("[GlobalSearchScreen] load more", err);
+    } finally {
+      if (requestId === requestIdRef.current) setLoading(false);
     }
   }, [loading, hasMore, messages, tab, isMediaTab, trimmed]);
 

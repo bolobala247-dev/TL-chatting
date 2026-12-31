@@ -206,7 +206,10 @@ test("one auth subscription restores the session without blocking on the profile
     },
   };
   const store = { getState: () => ({ reset() { resets++; } }) };
+  const anchors = anchorStore();
+  const { useJumpStore } = load("stores/jumpStore", { "@/src/lib/constants": constants });
   const { useAuthStore } = load("stores/authStore", {
+    "@/src/stores/scrollAnchorStore": anchors,
     "expo-linking": {},
     "@/src/lib/constants": constants,
     "@/src/lib/supabase": { supabase },
@@ -219,7 +222,7 @@ test("one auth subscription restores the session without blocking on the profile
     "@/src/stores/chatStore": { useChatStore: store },
     "@/src/stores/roomStore": { useRoomStore: store },
     "@/src/stores/privacyStore": { usePrivacyStore: store },
-    "@/src/stores/jumpStore": { useJumpStore: store },
+    "@/src/stores/jumpStore": { useJumpStore },
   });
   const auth = useAuthStore.getState;
   const stop = auth().initialize();
@@ -228,14 +231,22 @@ test("one auth subscription restores the session without blocking on the profile
   const request = auth().fetchProfile();
   notify("TOKEN_REFRESHED", { user: { id: "A" } });
   assert.equal(wipes, 0);
+  anchors.useScrollAnchorStore.getState().setAnchor(anchorRow());
+  assert.ok(anchors.useScrollAnchorStore.getState().anchors.room);
+  useJumpStore.getState().pushHistory("room", "bottom");
+  useJumpStore.getState().setHighlight("room", "old");
   notify("SIGNED_OUT", null);
   notify("SIGNED_IN", { user: { id: "B" } });
   pending.resolve({ data: { id: "A" } });
   await request;
   assert.equal(auth().profile, null);
   assert.equal(auth().user.id, "B");
+  assert.equal(anchors.useScrollAnchorStore.getState().ownerId, "B");
+  assert.deepEqual(anchors.useScrollAnchorStore.getState().anchors, {});
   assert.equal(wipes, 1);
-  assert.equal(resets, 4);
+  assert.equal(resets, 3);
+  assert.deepEqual(useJumpStore.getState().historyByRoom, {});
+  assert.deepEqual(useJumpStore.getState().highlightByRoom, {});
   stop();
   assert.equal(unsubscribed, 1);
 });
@@ -334,7 +345,7 @@ test("a failed reply propagates to the composer and removes only its own placeho
   assert.ok(chat().messages.room.some(message => message.id === "legacy"));
 });
 
-test("Wave 1: SQLite restart, page replacement, pruning, album handoff and ACK", async t => {
+async function testDatabase(t) {
   const { DatabaseSync } = require("node:sqlite");
   const { mkdtempSync, unlinkSync, rmdirSync } = require("node:fs");
   const dir = mkdtempSync(require("node:path").join(require("node:os").tmpdir(), "talo-"));
@@ -359,7 +370,15 @@ test("Wave 1: SQLite restart, page replacement, pruning, album handoff and ACK",
   const migrations = load("db/migrations", { "@/src/lib/constants": constants });
   const { createRepositories } = load("db/repositories/sqlite", { "../migrations": migrations });
   await migrations.runMigrations(db);
-  const { messages, uploadQueue, outbox } = createRepositories(db);
+  return { db, migrations, createRepositories, repositories: createRepositories(db), reopen() {
+    sql.close();
+    sql = new DatabaseSync(path);
+  } };
+}
+
+test("Wave 1: SQLite restart, page replacement, pruning, album handoff and ACK", async t => {
+  const { db, migrations, repositories, reopen } = await testDatabase(t);
+  const { messages, uploadQueue, outbox } = repositories;
   const msg = { ...row("text"), sender_id: "me", content: "hello", type: "text",
     reply_to: null, media_url: null, thread_id: null, deleted_at: null, deleted_by: null,
     pinned_at: null, pinned_by: null, updated_at: null };
@@ -375,8 +394,7 @@ test("Wave 1: SQLite restart, page replacement, pruning, album handoff and ACK",
   await uploadQueue.markUploaded("task1", "path1", "https://example.org/1");
   await messages.replaceNewestWindow("room", []);
   await messages.pruneRoom("room", 0);
-  sql.close();
-  sql = new DatabaseSync(path);
+  reopen();
   await migrations.runMigrations(db);
   assert.equal(await messages.hasUnsent("room"), true);
   const rows = await messages.getPageByRoom("room", 1);
@@ -688,13 +706,170 @@ test("message menu routes reactions, saves and ownership actions, including expi
   own["common:actions.edit"]();
   assert.equal(controls()["common:actions.edit"], undefined);
   clock.mock.mockImplementation(() => now);
+  props.message.created_at = "invalid";
+  assert.equal(controls()["common:actions.edit"], undefined);
+  props.message.created_at = new Date(now + 5000).toISOString();
+  controls()["common:actions.edit"]();
   props.message.sender_id = "peer";
   const peer = controls();
   for (const key of ["actions.recall", "common:actions.edit", "receipts.viewSeen"]) {
     assert.equal(peer[key], undefined);
   }
   peer["report.action"]();
-  assert.deepEqual(calls, [true, false, "🌊", "seen", "recall", "edit", "report"]);
+  assert.deepEqual(calls, [true, false, "🌊", "seen", "recall", "edit", "edit", "report"]);
   props.message.outbox_status = "pending";
   assert.deepEqual(controls(), {});
+});
+
+function anchorStore(storage = new Map()) {
+  return load("stores/scrollAnchorStore", {
+    "@/src/lib/constants": constants,
+    "@react-native-async-storage/async-storage": { __esModule: true, default: {
+      getItem: key => storage.get(key) ?? null,
+      setItem: (key, value) => storage.set(key, value),
+    } },
+  });
+}
+
+function anchorRow() {
+  return { roomId: "room", messageId: "old", createdAt: row("old").created_at,
+    updatedAt: Date.now(), atBottom: false, offsetRatio: 0 };
+}
+
+test("Wave 2: real SQLite FTS and LIKE reject removed rooms, recalls and delayed repair", async t => {
+  const { migrations, db, repositories, createRepositories } = await testDatabase(t);
+  const { messages, rooms } = repositories;
+  let search = repositories.search;
+  const databaseService = { repositories };
+  const mocks = {
+    "@/src/lib/constants": constants,
+    "@/src/services/databaseService": { databaseService },
+    "@/src/lib/diagnostics": { diag: { count() {}, observe() {}, event() {}, enabled: () => false } },
+  };
+  const { searchIndexer } = load("services/searchIndexer", mocks);
+  const msg = { ...row("m"), type: "text", content: "Báo cáo", sender_id: "me",
+    deleted_at: null, deleted_by: null, media_url: null, reply_to: null, thread_id: null,
+    pinned_at: null, pinned_by: null, updated_at: null };
+  const other = { ...msg, id: "n", room_id: "other" };
+  const query = (text, roomId) => search.search({ query: text, roomId, kind: "message",
+    weights: { bm25: 1, recency: 1, room: 1 }, snippetTokens: 8, minTokenLen: 2, limit: 20 });
+  await rooms.replaceAll(["room", "other"].map(id => ({ ...room(id), last_message_at: null })));
+  await messages.upsertMany([msg, other]);
+  await searchIndexer.repair();
+  assert.equal((await query("Báo")).path, "like");
+  assert.equal(await migrations.ensureSearchFtsSchema(db), true);
+  search = createRepositories(db).search;
+  await searchIndexer.repair();
+  assert.equal((await query("bao")).path, "fts");
+  assert.equal((await query("bao")).hits.length, 2);
+  assert.equal((await query("B", "room")).hits.length, 1);
+  await messages.upsertMany([{ ...msg, content: null, deleted_at: new Date().toISOString() }]);
+  await messages.upsertMany([msg]);
+  await searchIndexer.apply([msg]);
+  assert.equal(await search.count(), 1);
+  assert.equal((await query("bao", "room")).hits.length, 0);
+  const { list, cacheService, roomService } = stores();
+  cacheService.forgetRoom = id => rooms.deleteById(id);
+  roomService.deleteConversation = async () => {};
+  list().applyRoomsDelta([room("other")]);
+  await list().deleteConversation("other");
+  list().applyRoomsDelta([room("other")]);
+  assert.equal(list().rooms.length, 0);
+  await searchIndexer.apply([other]);
+  await searchIndexer.repair();
+  assert.equal(await search.count(), 0);
+  assert.equal((await query("bao")).hits.length, 0);
+  const fresh = { ...msg, id: "fresh" };
+  await messages.upsertMany([fresh]);
+  await searchIndexer.apply([fresh]);
+  await rooms.replaceAll([]);
+  assert.equal(await search.count(), 0);
+  assert.equal((await db.getFirstAsync("SELECT count(*) n FROM message_fts WHERE message_fts MATCH 'bao'")).n, 0);
+});
+
+test("Wave 2: offline preview, online complete RPC pages and web without SQLite", async () => {
+  let online = false;
+  const calls = [];
+  const databaseService = { repositories: {
+    search: { search: async () => ({ hits: [{ message_id: "cached", room_id: "room" }], path: "fts" }) },
+    rooms: { getAll: async () => [room("room")] }, participants: { getByRoom: async () => [] },
+  } };
+  const { searchService } = load("services/searchService", {
+    "@/src/lib/constants": constants,
+    "@/src/services/databaseService": { databaseService },
+    "@/src/services/connectivity": { connectivity: { isOnline: () => online } },
+    "@/src/lib/diagnostics": { diag: { count() {}, observe() {} } },
+    "@/src/lib/supabase": { supabase: { rpc: async (name, args) => {
+      calls.push([name, args.p_before]);
+      return { data: [row("uncached")] };
+    } } },
+  });
+  const search = options => searchService.searchMessages("abc", "message", options);
+  assert.equal((await search())[0].id, "cached");
+  assert.equal(calls.length, 0);
+  online = true;
+  let preview;
+  assert.deepEqual(await search({ onLocal: rows => { preview = rows; } }), [row("uncached")]);
+  assert.equal(preview[0].id, "cached");
+  databaseService.repositories = null;
+  assert.deepEqual(await search({ before: "cursor" }), [row("uncached")]);
+  assert.deepEqual(calls, [["search_messages", undefined], ["search_messages", "cursor"]]);
+});
+
+test("Wave 2: persisted anchor maps through dates, missing reply resolves remotely, stale jump is ignored", async () => {
+  const storage = new Map();
+  const store = anchorStore(storage).useScrollAnchorStore.getState();
+  store.setOwner("A");
+  store.setAnchor(anchorRow());
+  const { useScrollAnchorStore, isRestorable } = anchorStore(storage);
+  const anchor = useScrollAnchorStore.getState().anchors.room;
+  assert.ok(isRestorable(anchor));
+  assert.ok(!isRestorable({ ...anchor, updatedAt: 1 }));
+  const saved = [];
+  const rows = [row("today", 3), row("yesterday", 2), row("old")];
+  const { renderedIndex, loadJumpWindow } = load("hooks/useScrollManager", {
+    "react-native": {}, "expo-router": {}, "@/src/lib/constants": constants,
+    "@/src/services/cacheService": { cacheService: {
+      getMessageTimestamp: async () => undefined,
+      getRoomMessagesAround: async () => rows.slice(0, 1),
+      saveMessages: data => saved.push(data),
+    } },
+    "@/src/services/messageService": { messageService: {
+      getMessageTimestamp: async () => anchor.createdAt, getMessagesAround: async () => rows,
+    } },
+    "@/src/lib/jumpBus": {}, "@/src/stores/authStore": {}, "@/src/stores/chatStore": {},
+    "@/src/stores/jumpStore": {}, "@/src/stores/roomStore": {}, "@/src/stores/scrollAnchorStore": {},
+  });
+  const target = { roomId: "room", messageId: anchor.messageId, source: "reply" };
+  const result = await loadJumpWindow(target, () => true);
+  const rendered = load("lib/messageRows").buildMessageRows(result);
+  for (const row of rows) {
+    const item = rendered[renderedIndex(result, row.id)];
+    assert.equal(item.message.id, row.id);
+    assert.equal(item.showDate, true);
+  }
+  assert.deepEqual(await loadJumpWindow(target, () => false), []);
+  assert.equal(saved.length, 1);
+  useScrollAnchorStore.getState().setOwner("B");
+  assert.deepEqual(anchorStore(storage).useScrollAnchorStore.getState().anchors, {});
+});
+
+test("Wave 2: delta updates a detached recall without moving the target, bottom keeps new arrivals", () => {
+  const { chat, cacheService } = stores();
+  cacheService.pruneRoom = () => {};
+  cacheService.mergeMessages = mergeMessageWindow;
+  const { syncService } = load("services/syncService", {
+    "@/src/lib/constants": constants, "@/src/lib/diagnostics": { diag: { count() {}, observe() {} } },
+    "@/src/services/cacheService": { cacheService }, "@/src/services/roomService": {},
+    "@/src/services/messageService": {}, "@/src/stores/authStore": {},
+    "@/src/stores/chatStore": { useChatStore: { getState: chat } }, "@/src/stores/roomStore": {},
+  });
+  chat().setRoomMessages("room", [row("latest", 3)]);
+  chat().setHistory("room", [row("target", 2), row("old")]);
+  syncService.applyServerMessages("room", [row("new", 4), { ...row("old"), deleted_at: "now" }]);
+  assert.deepEqual(chat().history.room.map(m => m.id), ["target", "old"]);
+  assert.equal(chat().history.room[1].deleted_at, "now");
+  chat().setHistory("room");
+  assert.equal(chat().history.room, undefined);
+  assert.equal(chat().messages.room[0].id, "new");
 });

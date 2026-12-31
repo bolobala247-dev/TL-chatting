@@ -97,6 +97,10 @@ export const cacheService = {
     }
   },
 
+  async getMessageTimestamp(roomId: string, id: string) {
+    return databaseService.repositories?.messages.getTimestamp(roomId, id).catch(() => undefined);
+  },
+
   /**
    * A cached window centered on a message time (Phase 9 §3.3): up to `radius`
    * rows each side of `around`, newest-first. Lets scroll restore / search-jump
@@ -121,12 +125,16 @@ export const cacheService = {
   // Writes (write-through, fire-and-forget)
   // -------------------------------------------------------------------------
 
-  /** Persist a fresh full get_user_rooms snapshot (replaces the cached list). */
-  saveRooms(rooms: RoomWithLastMessage[]): void {
+  /** Remove membership and the derived search data in one transaction. */
+  async forgetRoom(roomId: string): Promise<void> {
+    const repos = databaseService.repositories;
+    if (repos) await repos.rooms.deleteById(roomId);
+  },
+
+  saveRooms(rooms: RoomWithLastMessage[], delta = false): void {
     const repos = databaseService.repositories;
     if (!repos) return;
-    void repos.rooms
-      .replaceAll(rooms)
+    void (delta ? repos.rooms.upsertMany(rooms) : repos.rooms.replaceAll(rooms))
       .catch((err) => console.error("[cacheService] saveRooms", err));
   },
 
@@ -145,12 +153,11 @@ export const cacheService = {
     void repos.messages
       .replaceNewestWindow(roomId, rows)
       .then(() => {
-        if (repos === databaseService.repositories) advanceMessageCursors(snapshot);
+        if (repos !== databaseService.repositories) return;
+        advanceMessageCursors(snapshot);
+        void searchIndexer.apply(rows);
       })
       .catch((err) => console.error("[cacheService] saveMessagePage", err));
-    // Reconcile the search index for the same window (Phase 8B §6) — beside the
-    // cursor seam, fire-and-forget, flag-gated inside the indexer.
-    void searchIndexer.applyPage(roomId, rows);
   },
 
   /** Upsert individual messages (older pages, realtime events, confirmed sends). */
@@ -164,14 +171,13 @@ export const cacheService = {
       .then(() => {
         // A lone realtime event or ACK can arrive before an older missed
         // message. Only a complete, persisted delta can advance the cursor.
-        if (options?.completeDelta && repos === databaseService.repositories) {
+        if (repos !== databaseService.repositories) return;
+        void searchIndexer.apply(rows);
+        if (options?.completeDelta) {
           advanceMessageCursors(rows);
         }
       })
       .catch((err) => console.error("[cacheService] saveMessages", err));
-    // …and index the same batch for local search (Phase 8B §6) — the indexer
-    // rides this exact seam, fire-and-forget, flag-gated internally.
-    void searchIndexer.apply(rows);
   },
 
   /** Remove one message from the cache (hard delete / undo send). */
@@ -281,6 +287,7 @@ export const cacheService = {
     if (!repos) return;
     try {
       await repos.outbox.markSent(id, serverRow);
+      if (repos === databaseService.repositories) void searchIndexer.apply([serverRow]);
     } catch (err) {
       console.error("[cacheService] markOutboxSent", err);
     }

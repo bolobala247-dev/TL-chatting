@@ -93,6 +93,13 @@ export const messageService = {
     return data ?? [];
   },
 
+  async getMessageTimestamp(roomId: string, id: string) {
+    const { data, error } = await supabase.from("messages").select("created_at")
+      .eq("room_id", roomId).eq("id", id).maybeSingle();
+    if (error) throw error;
+    return data?.created_at ?? undefined;
+  },
+
   // Phase 11 §5.1: a window centered on a message time, straight from the
   // server — used only when the local cache misses a deep jump target. Two
   // bounded selects (at-or-before + strictly-after), merged newest-first to

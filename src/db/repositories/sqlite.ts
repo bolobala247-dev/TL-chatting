@@ -189,7 +189,7 @@ function createMessageRepository(db: SQLiteDatabase): MessageRepository {
         );
         if (oldest != null) {
           await txn.runAsync(
-            "DELETE FROM messages WHERE status = 'sent' AND room_id = ? AND created_at >= ?",
+            "DELETE FROM messages WHERE status = 'sent' AND deleted_at IS NULL AND room_id = ? AND created_at >= ?",
             [roomId, oldest]
           );
         }
@@ -221,6 +221,13 @@ function createMessageRepository(db: SQLiteDatabase): MessageRepository {
             [roomId, roomId, limit]
           );
       return rows.map(rowToMessage);
+    },
+
+    async getTimestamp(roomId, id) {
+      const row = await db.getFirstAsync<{ created_at: string }>(
+        "SELECT created_at FROM messages WHERE room_id = ? AND id = ?", [roomId, id]
+      );
+      return row?.created_at;
     },
 
     async getWindowAround(roomId, around, radius) {
@@ -321,6 +328,8 @@ function createRoomRepository(db: SQLiteDatabase): RoomRepository {
         // Full-list snapshot: rooms the user left disappear from the cache
         await txn.runAsync("DELETE FROM rooms");
         await upsertInTxn(txn, rooms);
+        await txn.runAsync("DELETE FROM search_index WHERE room_id NOT IN (SELECT room_id FROM rooms)");
+        await txn.runAsync("DELETE FROM messages WHERE status = 'sent' AND room_id NOT IN (SELECT room_id FROM rooms)");
       });
     },
 
@@ -336,7 +345,11 @@ function createRoomRepository(db: SQLiteDatabase): RoomRepository {
     },
 
     async deleteById(roomId) {
-      await db.runAsync("DELETE FROM rooms WHERE room_id = ?", [roomId]);
+      await db.withExclusiveTransactionAsync(async txn => {
+        await txn.runAsync("DELETE FROM rooms WHERE room_id = ?", [roomId]);
+        await txn.runAsync("DELETE FROM search_index WHERE room_id = ?", [roomId]);
+        await txn.runAsync("DELETE FROM messages WHERE status = 'sent' AND room_id = ?", [roomId]);
+      });
     },
 
     async clear() {
@@ -1216,7 +1229,7 @@ function createSearchRepository(db: SQLiteDatabase): SearchRepository {
 
     async removeOrphans() {
       await db.runAsync(
-        "DELETE FROM search_index WHERE message_id NOT IN (SELECT id FROM messages)"
+        "DELETE FROM search_index WHERE message_id NOT IN (SELECT id FROM messages WHERE deleted_at IS NULL AND status = 'sent' AND room_id IN (SELECT room_id FROM rooms))"
       );
     },
 
@@ -1225,7 +1238,9 @@ function createSearchRepository(db: SQLiteDatabase): SearchRepository {
       const mediaLane = kind !== "message";
       const lane = lanePredicate(kind);
       const roomScope = roomId ?? "";
-      const beforeClause = before ? " AND si.created_at < ?" : "";
+      const beforeClause = (roomId ? " AND si.room_id = ?" : "") +
+        (before ? " AND si.created_at < ?" : "");
+      const pageArgs = [...(roomId ? [roomId] : []), ...(before ? [before] : []), limit];
 
       const tokens = searchTokens(params.query);
       const usable = tokens.filter((t) => t.length >= params.minTokenLen);
@@ -1241,11 +1256,13 @@ function createSearchRepository(db: SQLiteDatabase): SearchRepository {
                   m.attachments AS attachments,
                   0 AS score, NULL AS snippet, NULL AS highlight
              FROM search_index si
-             JOIN messages m ON m.id = si.message_id
+             JOIN rooms r ON r.room_id = si.room_id
+             JOIN messages m ON m.id = si.message_id AND m.room_id = si.room_id
+               AND m.deleted_at IS NULL AND m.status = 'sent' AND m.content IS si.text
             WHERE ${lane}${beforeClause}
             ORDER BY si.created_ms DESC, si.message_id
             LIMIT ?`,
-          before ? [before, limit] : [limit]
+          pageArgs
         );
         return { hits: rows.map(rowToSearchHit), path: "empty" };
       }
@@ -1267,8 +1284,7 @@ function createSearchRepository(db: SQLiteDatabase): SearchRepository {
           params.snippetTokens,
           matchExpr,
         ];
-        if (before) args.push(before);
-        args.push(limit);
+        args.push(...pageArgs);
         const rows = await db.getAllAsync<SearchHitRow>(
           `SELECT si.message_id, si.room_id, si.sender_id, si.type, si.created_at,
                   m.content AS content, m.media_url AS media_url,
@@ -1280,10 +1296,12 @@ function createSearchRepository(db: SQLiteDatabase): SearchRepository {
                   highlight(message_fts, 0, '${HL_OPEN}', '${HL_CLOSE}') AS highlight
              FROM message_fts
              JOIN search_index si ON si.rowid = message_fts.rowid
-             JOIN messages m ON m.id = si.message_id
+             JOIN rooms r ON r.room_id = si.room_id
+             JOIN messages m ON m.id = si.message_id AND m.room_id = si.room_id
+               AND m.deleted_at IS NULL AND m.status = 'sent' AND m.content IS si.text
             WHERE message_fts MATCH ?
               AND ${lane}${beforeClause}
-            ORDER BY score ASC, si.created_ms DESC, si.message_id
+            ORDER BY si.created_at DESC, score ASC, si.message_id
             LIMIT ?`,
           args
         );
@@ -1301,8 +1319,7 @@ function createSearchRepository(db: SQLiteDatabase): SearchRepository {
       const args: (string | number)[] = [params.weights.recency, nowMs, params.weights.room, roomScope];
       args.push(like);
       if (mediaLane) args.push(like);
-      if (before) args.push(before);
-      args.push(limit);
+      args.push(...pageArgs);
       const rows = await db.getAllAsync<SearchHitRow>(
         `SELECT si.message_id, si.room_id, si.sender_id, si.type, si.created_at,
                 m.content AS content, m.media_url AS media_url,
@@ -1311,9 +1328,11 @@ function createSearchRepository(db: SQLiteDatabase): SearchRepository {
                  - ? * (CASE WHEN si.room_id = ? THEN 1 ELSE 0 END)) AS score,
                 NULL AS snippet, NULL AS highlight
            FROM search_index si
-           JOIN messages m ON m.id = si.message_id
+           JOIN rooms r ON r.room_id = si.room_id
+             JOIN messages m ON m.id = si.message_id AND m.room_id = si.room_id
+               AND m.deleted_at IS NULL AND m.status = 'sent' AND m.content IS si.text
           WHERE ${lane} AND ${textMatch}${beforeClause}
-          ORDER BY score ASC, si.created_ms DESC, si.message_id
+          ORDER BY si.created_at DESC, score ASC, si.message_id
           LIMIT ?`,
         args
       );
@@ -1323,13 +1342,15 @@ function createSearchRepository(db: SQLiteDatabase): SearchRepository {
     async coverageAudit(limit) {
       const driftRow = await db.getFirstAsync<{ n: number }>(
         `SELECT COUNT(*) AS n FROM messages m
-          WHERE m.deleted_at IS NULL AND (m.type IS NULL OR m.type <> 'system')
-            AND NOT EXISTS (SELECT 1 FROM search_index si WHERE si.message_id = m.id)`
+          WHERE m.deleted_at IS NULL AND m.status = 'sent'
+            AND m.room_id IN (SELECT room_id FROM rooms) AND (m.type IS NULL OR m.type <> 'system')
+            AND NOT EXISTS (SELECT 1 FROM search_index si WHERE si.message_id = m.id AND si.text IS m.content)`
       );
       const rows = await db.getAllAsync<MessageRow>(
         `SELECT m.* FROM messages m
-          WHERE m.deleted_at IS NULL AND (m.type IS NULL OR m.type <> 'system')
-            AND NOT EXISTS (SELECT 1 FROM search_index si WHERE si.message_id = m.id)
+          WHERE m.deleted_at IS NULL AND m.status = 'sent'
+            AND m.room_id IN (SELECT room_id FROM rooms) AND (m.type IS NULL OR m.type <> 'system')
+            AND NOT EXISTS (SELECT 1 FROM search_index si WHERE si.message_id = m.id AND si.text IS m.content)
           ORDER BY m.created_at DESC
           LIMIT ?`,
         [limit]

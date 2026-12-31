@@ -40,6 +40,7 @@ function sortRooms(rooms: RoomWithLastMessage[]): RoomWithLastMessage[] {
 // A reset or a newer full refresh invalidates earlier network/cache reads.
 let requestId = 0;
 let generation = 0;
+const removedRooms = new Set<string>();
 
 export const useRoomStore = create<RoomState>((set, get) => ({
   rooms: [],
@@ -68,6 +69,11 @@ export const useRoomStore = create<RoomState>((set, get) => ({
       const rooms = await roomService.getUserRooms(userId);
       if (request !== requestId) return;
       received = true;
+      const allowed = new Set(rooms.map(room => room.room_id));
+      for (const room of get().rooms) {
+        if (!allowed.has(room.room_id)) removedRooms.add(room.room_id);
+      }
+      for (const id of allowed) removedRooms.delete(id);
       set({ rooms, loading: false });
       // Write-through: persist the fresh snapshot (async, never blocks UI)
       cacheService.saveRooms(rooms);
@@ -82,14 +88,15 @@ export const useRoomStore = create<RoomState>((set, get) => ({
   // re-sorted into room-list order. Membership removals aren't expressed here
   // (see roomService.getRoomsDelta) — those keep the full-resync path.
   applyRoomsDelta: (rows) => {
+    rows = rows.filter(row => !removedRooms.has(row.room_id));
     if (rows.length === 0) return;
     set((state) => {
       const byId = new Map(state.rooms.map((r) => [r.room_id, r]));
       for (const row of rows) byId.set(row.room_id, row);
       return { rooms: sortRooms(Array.from(byId.values())) };
     });
-    // Write-through: persist the merged snapshot (async, never blocks UI)
-    cacheService.saveRooms(get().rooms);
+    // A delta cannot establish that an absent room was removed.
+    cacheService.saveRooms(rows, true);
   },
 
   updateRoomLastMessage: (roomId, content, senderName, timestamp, type) => {
@@ -173,7 +180,13 @@ export const useRoomStore = create<RoomState>((set, get) => ({
     try {
       await roomService.deleteConversation(roomId);
       if (started !== generation) return;
-      cacheService.saveRooms(get().rooms);
+      requestId++;
+      removedRooms.add(roomId);
+      set({ rooms: get().rooms.filter(r => r.room_id !== roomId), loading: false });
+      // The server already removed membership. Never roll it back on disk failure.
+      await cacheService.forgetRoom(roomId).catch(error =>
+        console.error("[roomStore] forgetRoom", error)
+      );
     } catch (error) {
       console.error("[roomStore] deleteConversation", error);
       if (started !== generation) return;
@@ -187,6 +200,7 @@ export const useRoomStore = create<RoomState>((set, get) => ({
   reset: () => {
     requestId++;
     generation++;
+    removedRooms.clear();
     set({ rooms: [], loading: false, error: null });
   },
 }));

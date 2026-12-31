@@ -102,7 +102,7 @@ function buildMediaText(m: MessageWithMeta): string | null {
  */
 export function buildSearchDoc(m: MessageWithMeta): SearchDoc | null {
   if (m.id.startsWith("temp-")) return null;
-  if (m.deleted_at != null) return null;
+  if (m.deleted_at != null || m.outbox_status) return null;
   const type = m.type ?? "text";
   if (type === "system") return null;
 
@@ -241,6 +241,7 @@ export const searchIndexer = {
       await repo.removeOrphans(); // I-S2: no index row without a backing message
       let indexed = 0;
       for (;;) {
+        if (repo !== databaseService.repositories?.search) break;
         const { pending, drift } = await repo.coverageAudit(SEARCH_REPAIR_BATCH);
         if (diag.enabled()) diag.gauge("search.coverage_drift", drift);
         if (pending.length === 0) break;

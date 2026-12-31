@@ -393,6 +393,18 @@ export function useRealtimeRooms() {
         )
         .on(
           "postgres_changes",
+          { event: "UPDATE", schema: "public", table: "messages" },
+          (payload) => {
+            const message = payload.new as Message;
+            const chat = useChatStore.getState();
+            // Active room already receives its own filtered UPDATE stream.
+            if (!disposed && message.deleted_at && chat.activeRoomId !== message.room_id) {
+              chat.updateMessage(message);
+            }
+          }
+        )
+        .on(
+          "postgres_changes",
           {
             event: "INSERT",
             schema: "public",

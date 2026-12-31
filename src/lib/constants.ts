@@ -172,10 +172,10 @@ export const IMAGE_PREFETCH_COUNT = 10;
 // server search_messages RPC byte-for-byte (online-only, no index reads); the
 // v5 index tables may exist on disk but are never queried. true ⇒ search runs
 // local-first over the SQLite FTS5 index (offline, ranked, highlighted),
-// falling back to the RPC only when the cache/FTS is unavailable. INDEPENDENT
+// then uses authoritative RPC pages online or when SQLite is unavailable. INDEPENDENT
 // of every other feature flag — toggling search can never change delivery,
 // sync, or media behavior. Rollback = flip false.
-export const FEATURE_LOCAL_SEARCH = false;
+export const FEATURE_LOCAL_SEARCH = true;
 // Below this trimmed-query length FTS prefix terms are skipped and the service
 // falls back to a bounded local LIKE scan over search_index.text (§5.3).
 export const SEARCH_MIN_TOKEN_LEN = 2;
@@ -207,7 +207,7 @@ export const SEARCH_SCHEMA_VERSION = "fts5:unicode61-rd2:cols=text,media_text:v1
 // Telegram-style "N tin nhắn mới" pill. INDEPENDENT of every other feature
 // flag — toggling it can never change delivery, sync, media, or search.
 // Rollback = flip false (anchors on disk are simply never read).
-export const FEATURE_SCROLL_RESTORE = false;
+export const FEATURE_SCROLL_RESTORE = true;
 // A reading position older than this is treated as stale and ignored on restore
 // (also bounds AsyncStorage growth). 7 days — a generous ceiling.
 export const ANCHOR_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -234,7 +234,7 @@ export const SCROLL_BOTTOM_THRESHOLD_PX = 120;
 // mention, notification, unread) funnels through ONE pipeline: resolve target →
 // around-load if needed → centered scroll → one-shot highlight → return trail.
 // Builds on FEATURE_SCROLL_RESTORE (enable together). Rollback = flip false.
-export const FEATURE_SCROLL_TO_MESSAGE = false;
+export const FEATURE_SCROLL_TO_MESSAGE = true;
 // Rows loaded each side of a jump target for the around-window (mirrors the
 // page size so a swap stays O(window), never O(conversation) — §15).
 export const JUMP_WINDOW_RADIUS = MESSAGES_PER_PAGE;

@@ -120,6 +120,8 @@ export default function ChatScreen() {
     [focus, at]
   );
   const {
+    displayMessages,
+    inHistory,
     listRef,
     initialScrollIndex,
     onScroll,
@@ -354,8 +356,8 @@ export default function ChatScreen() {
     }
 
     const sentAt = editingMessage.created_at ? Date.parse(editingMessage.created_at) : NaN;
-    const age = Date.now() - sentAt;
-    if (!(age >= 0 && age < EDIT_MESSAGE_WINDOW_MS)) {
+    const expiresAt = sentAt + EDIT_MESSAGE_WINDOW_MS;
+    if (!Number.isFinite(sentAt) || Date.now() >= expiresAt) {
       setEditError(t("message.editExpired"));
       return;
     }
@@ -554,7 +556,7 @@ export default function ChatScreen() {
       </View>
 
       <View className="flex-1">
-        {loadFailed && (
+        {!inHistory && loadFailed && (
           <Pressable
             accessibilityRole="button"
             onPress={retryLoad}
@@ -567,9 +569,10 @@ export default function ChatScreen() {
         )}
         <MessageList
           loadFailed={loadFailed}
-          messages={messages}
-          loading={loading}
-          hasMore={hasMore}
+          key={inHistory ? "history" : "live"}
+          messages={displayMessages}
+          loading={!inHistory && loading}
+          hasMore={!inHistory && hasMore}
           participants={participants}
           showPollVoters={isGroup}
           onLoadMore={loadMore}

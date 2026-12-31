@@ -270,6 +270,33 @@ const MIGRATIONS: Migration[] = [
   MIGRATION_003_OUTBOX,
   MIGRATION_004_UPLOAD_QUEUE,
   MIGRATION_005_SEARCH_INDEX,
+  {
+    toVersion: 6,
+    name: "search_visibility",
+    statements: [
+      // Invalidate in the same transaction as the source change, even when
+      // indexing is disabled. The FTS external-content triggers follow DELETE.
+      `CREATE TRIGGER IF NOT EXISTS messages_search_delete AFTER DELETE ON messages BEGIN
+         DELETE FROM search_index WHERE message_id = OLD.id;
+       END;`,
+      `CREATE TRIGGER IF NOT EXISTS messages_search_replace AFTER INSERT ON messages
+       WHEN NEW.deleted_at IS NOT NULL OR NEW.status <> 'sent' BEGIN
+         DELETE FROM search_index WHERE message_id = NEW.id;
+       END;`,
+      // An old page / ACK must not resurrect a server tombstone.
+      `CREATE TRIGGER IF NOT EXISTS messages_keep_recall BEFORE INSERT ON messages
+       WHEN NEW.deleted_at IS NULL AND EXISTS (
+         SELECT 1 FROM messages WHERE id = NEW.id AND deleted_at IS NOT NULL
+       ) BEGIN SELECT RAISE(IGNORE); END;`,
+      // A delayed repair batch may finish after recall, edit or removal.
+      `CREATE TRIGGER IF NOT EXISTS search_require_message BEFORE INSERT ON search_index
+       WHEN NOT EXISTS (
+         SELECT 1 FROM messages WHERE id = NEW.message_id AND room_id = NEW.room_id
+           AND status = 'sent' AND deleted_at IS NULL AND content IS NEW.text
+           AND EXISTS (SELECT 1 FROM rooms WHERE room_id = NEW.room_id)
+       ) BEGIN SELECT RAISE(IGNORE); END;`,
+    ],
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION =
@@ -350,7 +377,11 @@ export async function ensureSearchFtsSchema(
     const stored = await db.getFirstAsync<{ value: string | null }>(
       "SELECT value FROM meta WHERE key = 'search_schema_hash'"
     );
-    let repopulate = false;
+    const existing = await db.getFirstAsync<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'message_fts'"
+    );
+    // A build with FTS5 may open a cache previously maintained by LIKE only.
+    let repopulate = !existing?.n;
     if (stored?.value != null && stored.value !== SEARCH_SCHEMA_VERSION) {
       // Tokenizer/column definition changed — drop the derived FTS layer so it
       // is rebuilt fresh. The projection rows survive, so FTS must be

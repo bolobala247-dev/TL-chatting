@@ -85,12 +85,13 @@ function ReplyContext({ replyToId, roomId }: { replyToId: string; roomId: string
   // Select the quoted message itself (stable reference): appending other
   // messages to the room does not re-render this preview
   const replyMessage = useChatStore((s) =>
+    s.history[roomId]?.find(m => m.id === replyToId) ??
     s.messages[roomId]?.find((m) => m.id === replyToId)
   );
 
-  if (!replyMessage) return null;
+  if (!replyMessage && !FEATURE_SCROLL_TO_MESSAGE) return null;
 
-  const preview = replyMessage.deleted_at
+  const preview = !replyMessage ? t("message.replyingTo") : replyMessage.deleted_at
     ? t("message.deleted")
     : replyMessage.content || t("message.imagePlaceholder");
 
@@ -101,7 +102,7 @@ function ReplyContext({ replyToId, roomId }: { replyToId: string; roomId: string
         jumpBus.request({
           roomId,
           messageId: replyToId,
-          createdAt: replyMessage.created_at ?? undefined,
+          createdAt: replyMessage?.created_at ?? undefined,
           source: "reply",
         })
     : undefined;

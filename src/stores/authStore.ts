@@ -16,6 +16,7 @@ import { OUTBOX_LOGOUT_DRAIN_MS } from "@/src/lib/constants";
 import { useChatStore } from "@/src/stores/chatStore";
 import { useRoomStore } from "@/src/stores/roomStore";
 import { usePrivacyStore } from "@/src/stores/privacyStore";
+import { useScrollAnchorStore } from "@/src/stores/scrollAnchorStore";
 import { useJumpStore } from "@/src/stores/jumpStore";
 import type { Profile } from "@/src/types";
 
@@ -60,6 +61,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     const user = session?.user ?? null;
     if (previous !== user?.id) {
       profileRequest++;
+      useScrollAnchorStore.getState().setOwner(user?.id ?? null);
       if (previous) {
         // Includes expired sessions and password recovery, not just the
         // Settings button. Detach the old cache before rendering a new user.

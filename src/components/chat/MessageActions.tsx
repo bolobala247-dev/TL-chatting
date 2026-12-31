@@ -79,8 +79,8 @@ export function MessageActions({
     setExpired(false);
     if (!visible || !isMine || message?.type !== "text") return;
     const remaining = expiresAt - Date.now();
-    if (remaining > 0 && remaining <= EDIT_MESSAGE_WINDOW_MS) {
-      const timer = setTimeout(() => setExpired(true), remaining);
+    if (remaining > 0) {
+      const timer = setTimeout(() => setExpired(true), Math.min(remaining, EDIT_MESSAGE_WINDOW_MS));
       return () => clearTimeout(timer);
     }
   }, [visible, message?.id, message?.type, isMine, expiresAt]);
@@ -115,7 +115,7 @@ export function MessageActions({
   ];
   if (isMine) {
     const now = Date.now();
-    if (message.type === "text" && !expired && sentAt <= now && now < expiresAt) {
+    if (message.type === "text" && !expired && Number.isFinite(sentAt) && now < expiresAt) {
       moreActions.push({
         label: t("common:actions.edit"),
         icon: { ios: "pencil", android: "edit", web: "edit" },

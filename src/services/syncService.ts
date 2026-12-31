@@ -118,6 +118,14 @@ function applyServerMessages(roomId: string, rows: MessageWithMeta[]): void {
   cacheService.saveMessages(rows, { completeDelta: true });
 
   const chat = useChatStore.getState();
+  const history = chat.history[roomId];
+  if (history) {
+    const byId = new Map(rows.map(row => [row.id, row]));
+    // Apply edits/recalls in place. Never prepend new arrivals to a deep jump.
+    if (history.some(m => byId.has(m.id))) {
+      chat.setHistory(roomId, history.map(m => byId.get(m.id) ?? m));
+    }
+  }
   const current = chat.messages[roomId];
   if (!current) return; // room evicted / never opened → SQLite is enough
 

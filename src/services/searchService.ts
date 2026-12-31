@@ -1,4 +1,5 @@
 import { supabase } from "@/src/lib/supabase";
+import { connectivity } from "@/src/services/connectivity";
 import { databaseService } from "@/src/services/databaseService";
 import { diag } from "@/src/lib/diagnostics";
 import {
@@ -19,24 +20,6 @@ import type {
   RoomWithLastMessage,
   SearchHit,
 } from "@/src/types";
-
-/**
- * Search service (Phase 8A/8B — design §7).
- *
- * Gains a **local-first** path behind `FEATURE_LOCAL_SEARCH`, while keeping the
- * exact `searchMessages(query, kind, opts) → MessageSearchResult[]` contract so
- * `app/search.tsx` is untouched (invariant: search must never affect rendering).
- *
- * Flag off, cache unavailable, or any local error ⇒ delegate to the legacy
- * server `search_messages` RPC, byte-identical to today (§16.5/§16.6). On the
- * local path, `SearchRepository` runs a single ranked SQL pass over the SQLite
- * cache — fully offline — and this service:
- *  - injects the ranking-weight policy (§8) the repo computes the blend from,
- *  - hydrates hits to `MessageSearchResult` from the already-cached
- *    rooms/participants/profiles (no network; missing fields degrade to null),
- *  - assembles the optional highlight/snippet side-channel (§9/§10) that the
- *    current screen ignores and renders exactly as today.
- */
 
 // Control-char delimiters the SearchRepository wraps FTS matches in (must match
 // HL_OPEN/HL_CLOSE in repositories/sqlite.ts) — never occur in chat text.
@@ -137,7 +120,7 @@ async function hydrate(hits: SearchHit[]): Promise<SearchResultRow[]> {
     );
   }
 
-  return hits.map((h) => {
+  return hits.filter(hit => roomsById.has(hit.room_id)).map((h) => {
     const room = roomsById.get(h.room_id);
     const sender = h.sender_id
       ? profilesByRoom.get(h.room_id)?.get(h.sender_id) ?? null
@@ -155,9 +138,6 @@ async function hydrate(hits: SearchHit[]): Promise<SearchResultRow[]> {
       sender_name: sender?.display_name ?? sender?.username ?? null,
       sender_avatar: sender?.avatar_url ?? null,
       room_name: room?.room_name ?? null,
-      // room_type is non-null in the shape; the cached room supplies it, and an
-      // uncached room (global hit) defaults to 'direct' (the screen never reads
-      // room_type — it only chooses room_name || sender_name for the title).
       room_type: room?.room_type ?? "direct",
       snippet: buildSnippet(h),
       ranges,
@@ -172,12 +152,18 @@ export const searchService = {
   async searchMessages(
     query: string,
     kind: MessageSearchKind,
-    options?: { roomId?: string; before?: string; limit?: number }
+    options?: {
+      roomId?: string;
+      before?: string;
+      limit?: number;
+      onLocal?: (rows: MessageSearchResult[]) => void;
+    }
   ): Promise<MessageSearchResult[]> {
     const limit = options?.limit ?? SEARCH_PAGE_SIZE;
 
-    // Local-first path (Phase 8B): flag on + cache ready ⇒ query SQLite FTS,
-    // fully offline. Any failure falls back to the server RPC below (§16.6).
+    // A local page is only a preview. Keep the server's ordering and cursor
+    // online, including rooms never opened and history outside the cache.
+    let local: MessageSearchResult[] | undefined;
     if (FEATURE_LOCAL_SEARCH) {
       const repo = databaseService.repositories?.search;
       if (repo) {
@@ -196,7 +182,10 @@ export const searchService = {
           diag.observe("search.query_ms", Date.now() - started, { path });
           diag.observe("search.results", hits.length);
           diag.count("search.path", 1, { path });
-          return await hydrate(hits);
+          local = await hydrate(hits);
+          if (repo !== databaseService.repositories?.search) return [];
+          if (!connectivity.isOnline()) return local;
+          if (local.length) options?.onLocal?.(local);
         } catch (err) {
           console.error("[searchService] local search failed — RPC fallback", err);
           diag.count("search.error", 1);
@@ -205,13 +194,16 @@ export const searchService = {
       }
     }
 
-    return this.searchMessagesRemote(query, kind, { ...options, limit });
+    try {
+      return await this.searchMessagesRemote(query, kind, { ...options, limit });
+    } catch (error) {
+      if (local) return local;
+      throw error;
+    }
   },
 
   /**
-   * Legacy server path — today's `search_messages` RPC, unchanged. Used when
-   * the flag is off, the cache is unavailable, or a local query errored, and
-   * retained as the opt-in deep-history augmentation (§7/§12).
+   * The server page is authoritative for membership, recalls and deep history.
    */
   async searchMessagesRemote(
     query: string,

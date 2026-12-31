@@ -25,6 +25,9 @@ type VotePatch = { user_id: string; option_index: number };
 type UploadProgress = { done: number; total: number; failed: number };
 
 interface ChatState {
+  // Detached history never replaces the live sync/pagination window.
+  history: Record<string, MessageWithMeta[] | undefined>;
+  setHistory: (roomId: string, rows?: MessageWithMeta[]) => void;
   messages: Record<string, MessageWithMeta[]>;
   // Per-room loading so pagination in one room never blocks another
   loadingByRoom: Record<string, boolean>;
@@ -129,14 +132,16 @@ function withPatchedMessage(
   roomId: string,
   messageId: string,
   patch: (m: MessageWithMeta) => MessageWithMeta
-): ChatState | Pick<ChatState, "messages"> {
-  const roomMessages = state.messages[roomId] ?? [];
-  if (!roomMessages.some((m) => m.id === messageId)) return state;
-  return withRoomMessages(
-    state,
-    roomId,
-    roomMessages.map((m) => (m.id === messageId ? patch(m) : m))
-  );
+): Partial<ChatState> {
+  const changes: Partial<ChatState> = {};
+  for (const key of ["messages", "history"] as const) {
+    const rows = state[key][roomId];
+    if (!rows?.some(m => m.id === messageId)) continue;
+    const updated = rows.map(m => m.id === messageId ? patch(m) : m);
+    if (key === "messages") changes.messages = { ...state.messages, [roomId]: updated };
+    else changes.history = { ...state.history, [roomId]: updated };
+  }
+  return changes.messages || changes.history ? changes : state;
 }
 
 // Warm expo-image's disk/memory cache for the newest image attachments of a
@@ -168,7 +173,14 @@ function prefetchAlbumImages(rows: MessageWithMeta[]): void {
 }
 
 export const useChatStore = create<ChatState>((set, get) => ({
+  history: {},
   messages: {},
+  setHistory: (roomId, rows) => set(state => {
+    const history = { ...state.history };
+    if (rows?.length) history[roomId] = rows;
+    else delete history[roomId];
+    return { history };
+  }),
   loadingByRoom: {},
   failedPage: {},
   hasMore: {},
@@ -389,12 +401,17 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // Persist the merged row (with its meta) when the message is windowed;
     // fall back to the raw payload for rooms not resident in RAM
     const patched = get()
-      .messages[message.room_id]?.find((m) => m.id === message.id);
+      .messages[message.room_id]?.find((m) => m.id === message.id)
+      ?? get().history[message.room_id]?.find(m => m.id === message.id);
     cacheService.saveMessages([patched ?? message]);
   },
 
   removeMessage: (messageId, roomId) => {
     noteChange(roomId, messageId, "delete");
+    const history = get().history[roomId];
+    if (history?.some(m => m.id === messageId)) {
+      get().setHistory(roomId, history.filter(m => m.id !== messageId));
+    }
     set((state) => {
       const roomMessages = state.messages[roomId] ?? [];
       return withRoomMessages(
@@ -597,7 +614,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
     );
     // Keep the cached row's embeds current (optimistic reverts re-persist,
     // so a failed toggle self-corrects on disk as well)
-    const patched = get().messages[roomId]?.find((m) => m.id === messageId);
+    const patched = get().messages[roomId]?.find(m => m.id === messageId)
+      ?? get().history[roomId]?.find(m => m.id === messageId);
     if (patched) cacheService.saveMessages([patched]);
   },
 
@@ -614,7 +632,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
         };
       })
     );
-    const patched = get().messages[roomId]?.find((m) => m.id === messageId);
+    const patched = get().messages[roomId]?.find(m => m.id === messageId)
+      ?? get().history[roomId]?.find(m => m.id === messageId);
     if (patched) cacheService.saveMessages([patched]);
   },
 
@@ -651,6 +670,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     inFlightFetches.clear();
     lruStamp.clear();
     set({
+      history: {},
       messages: {},
       loadingByRoom: {},
       failedPage: {},
