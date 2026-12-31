@@ -1,4 +1,9 @@
 {
+  "connectivity": {
+    "waiting_network": "Đang chờ mạng…",
+    "connecting": "Đang kết nối…",
+    "updating": "Đang cập nhật…"
+  },
   "defaultRoomName": "Chat",
   "rooms": {
     "loadFailed": "Không tải được danh sách trò chuyện.",

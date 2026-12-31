@@ -215,7 +215,7 @@ export function useMessages(roomId: string) {
       // id (v4 UUID); the message persists PENDING with staged local URIs and
       // the media worker uploads each attachment, then hands off to the outbox.
       // Staging failure throws synchronously (M9) → remove the RAM bubble.
-      if (FEATURE_MEDIA_PIPELINE && mediaService.isEnabled()) {
+      if (FEATURE_MEDIA_PIPELINE && cacheService.canQueue(user.id) && mediaService.isEnabled()) {
         const now = new Date().toISOString();
         const optimistic: MessageWithMeta = {
           id: Crypto.randomUUID(),

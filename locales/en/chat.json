@@ -1,4 +1,9 @@
 {
+  "connectivity": {
+    "waiting_network": "Waiting for network…",
+    "connecting": "Connecting…",
+    "updating": "Updating…"
+  },
   "defaultRoomName": "Chat",
   "rooms": {
     "loadFailed": "Could not load conversations.",

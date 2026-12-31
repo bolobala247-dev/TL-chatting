@@ -1,9 +1,26 @@
+import { Text } from "react-native";
 import { Tabs } from "expo-router";
 import { useTranslation } from "react-i18next";
+import { useConnectivity } from "@/src/hooks/useConnectivity";
 import { Icon } from "@/src/components/ui/Icon";
 import { FloatingTabBar } from "@/src/components/ui/TabBar";
 import { useRoomStore } from "@/src/stores/roomStore";
 import { useThemeColors } from "@/src/theme";
+
+function RoomConnectionStatus() {
+  const { t } = useTranslation("chat");
+  const { status } = useConnectivity();
+  if (status === "online") return null;
+  return (
+    <Text
+      accessibilityLiveRegion="polite"
+      numberOfLines={1}
+      className="mr-4 font-sans text-caption text-fg-secondary"
+    >
+      {t(`connectivity.${status}`)}
+    </Text>
+  );
+}
 
 export default function TabLayout() {
   const { t } = useTranslation();
@@ -38,6 +55,7 @@ export default function TabLayout() {
         name="index"
         options={{
           title: t("tabs.messages"),
+          headerRight: () => <RoomConnectionStatus />,
           tabBarBadge:
             unreadTotal > 0
               ? unreadTotal > 99

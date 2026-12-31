@@ -19,6 +19,7 @@ import {
   processVideo,
   type StagedMedia,
 } from "@/src/lib/imagePipeline";
+import { connectivity } from "@/src/services/connectivity";
 import { cacheService } from "@/src/services/cacheService";
 import { databaseService } from "@/src/services/databaseService";
 import { outboxService } from "@/src/services/outboxService";
@@ -150,7 +151,7 @@ function isPermanent(err: unknown): boolean {
   // HTTP status (storage REST / fetch wrappers): 403 policy, 413 too large,
   // 415 bad MIME → permanent; 408/429 → transient; 5xx → transient.
   const status = Number(e?.status ?? e?.statusCode);
-  if (typeof status === "number") {
+  if (Number.isFinite(status)) {
     if (status === 401 || status === 408 || status === 429) return false;
     if (status >= 400 && status < 500) return true;
     return false;
@@ -214,6 +215,12 @@ function remotePathFor(task: UploadTask): string {
 async function uploadOne(
   task: UploadTask
 ): Promise<{ path: string; url: string }> {
+  const checkOwner = () => {
+    if (!task.local_uri.startsWith(stagingDir(task.message_id))) {
+      throw permanentError("Account changed");
+    }
+  };
+  checkOwner();
   const path = remotePathFor(task);
 
   if (task.kind === "image") {
@@ -222,7 +229,7 @@ async function uploadOne(
     // Read the staged file directly. React Native fetch(file://...) is not
     // consistently supported across platforms.
     const buffer = await new File(task.local_uri).arrayBuffer();
-    if (!task.local_uri.startsWith(stagingDir(task.message_id))) throw permanentError("Account changed");
+    checkOwner();
     const { error } = await supabase.storage
       .from(BUCKET)
       .upload(path, buffer, { contentType: task.mime, upsert: true });
@@ -231,6 +238,7 @@ async function uploadOne(
     // Videos/files stream from disk — the blob never materializes in JS RAM.
     // Same Storage REST endpoint the SDK uses; x-upsert matches upsert:true.
     const { data } = await supabase.auth.getSession();
+    checkOwner();
     const token = data.session?.access_token;
     if (!token) throw new Error("no auth session for upload");
     const endpoint = `${process.env.EXPO_PUBLIC_SUPABASE_URL}/storage/v1/object/${BUCKET}/${path}`;
@@ -329,7 +337,7 @@ async function runTask(task: UploadTask): Promise<void> {
     if (!info.exists) throw permanentError("staged file missing");
 
     const startedAt = Date.now();
-    if (repos !== databaseService.repositories) return;
+    if (repos !== databaseService.repositories || !connectivity.isOnline()) return;
     const { path, url } = await uploadOne(task);
     if (repos !== databaseService.repositories) return;
     diag.observe("media.upload_ms", Date.now() - startedAt, {
@@ -361,6 +369,8 @@ async function handleUploadError(task: UploadTask, err: unknown): Promise<void> 
     console.error(`[mediaService] permanent failure ${task.id}`, err);
     return;
   }
+
+  if (!connectivity.isOnline()) return;
 
   // Transient: bump attempts; park once the cap is reached (§10.2).
   const nextAttempts = task.attempts + 1;
@@ -408,6 +418,7 @@ async function drainOnce(): Promise<number | null> {
   const parked = new Set<string>();
 
   for (;;) {
+    if (!connectivity.isOnline()) return null;
     const tasks = await cacheService.listActiveUploads();
     diag.gauge("media.queue_depth", tasks.length);
     if (tasks.length === 0) return null;

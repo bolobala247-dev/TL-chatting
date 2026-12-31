@@ -19,6 +19,7 @@ import { searchIndexer } from "@/src/services/searchIndexer";
 import { prefetchService } from "@/src/services/prefetchService";
 import { ThemeProvider, useTheme, useThemeBootstrap, useThemeColors } from "@/src/theme";
 import { waitForAccountCleanup } from "@/src/stores/authStore";
+import { useConnectivityMonitor } from "@/src/hooks/useConnectivity";
 import { useAuth } from "@/src/hooks/useAuth";
 import { useNotifications } from "@/src/hooks/useNotifications";
 import { usePresenceHeartbeat } from "@/src/hooks/usePresence";
@@ -56,6 +57,7 @@ function AuthGate() {
   const router = useRouter();
   const colors = useThemeColors();
 
+  useConnectivityMonitor(initialized ? userId : undefined);
   useNotifications(!!session && initialized);
   // Own presence heartbeat + privacy settings bootstrap (owner-only writes)
   usePresenceHeartbeat(!!session && initialized);

@@ -76,8 +76,7 @@ const laneCap: Record<PrefetchLane, number> = {
   media: PREFETCH_MEDIA_MAX_CONCURRENT,
 };
 
-// Pause is driven by AppState (background) and the public pause/resume seam
-// (reserved for a NetInfo/battery driver). Paused ⇒ the pump drains nothing.
+// Foreground and network availability are independent gates.
 let paused = false;
 let lastScheduleAt = 0;
 let idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -91,8 +90,7 @@ function bindAppState(): void {
   if (appStateBound) return;
   appStateBound = true;
   AppState.addEventListener("change", (state) => {
-    if (state === "active") resume();
-    else pause();
+    if (state === "active") pump();
   });
 }
 
@@ -105,7 +103,7 @@ function enqueue(task: PrefetchTask): void {
 }
 
 function pump(): void {
-  if (paused) return;
+  if (paused || (AppState.currentState && AppState.currentState !== "active")) return;
 
   // Idle-tier gating: LOW/IDLE only after a quiet debounce (§8.5). If the head
   // eligible task is idle-tier and we're still inside the debounce, re-pump later.
@@ -381,11 +379,3 @@ export const prefetchService = {
     pump();
   },
 };
-
-// Module-private resume used by the AppState binding (keeps `this` off the path).
-function resume(): void {
-  prefetchService.resume();
-}
-function pause(): void {
-  prefetchService.pause();
-}

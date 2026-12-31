@@ -4,6 +4,7 @@ import { supabase } from "@/src/lib/supabase";
 import { useChatStore } from "@/src/stores/chatStore";
 import { useRoomStore } from "@/src/stores/roomStore";
 import { useAuthStore } from "@/src/stores/authStore";
+import { connectivity } from "@/src/services/connectivity";
 import { syncService } from "@/src/services/syncService";
 import { outboxService } from "@/src/services/outboxService";
 import { mediaService } from "@/src/services/mediaService";
@@ -429,12 +430,14 @@ export function useRealtimeRooms() {
           if (disposed) return;
 
           if (status === "SUBSCRIBED") {
+            connectivity.setSocketDown(false);
             if (hadDrop) {
               // Recover unread counts / last messages missed while offline
               hadDrop = false;
               deltaResync();
             }
           } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+            connectivity.setSocketDown(true);
             hadDrop = true;
             scheduleReconnect();
           }
@@ -457,6 +460,7 @@ export function useRealtimeRooms() {
 
     return () => {
       disposed = true;
+      connectivity.setSocketDown(false);
       clearTimeout(retryTimer);
       appStateSub.remove();
       if (channel) supabase.removeChannel(channel);

@@ -298,7 +298,7 @@ test("a failed reply propagates to the composer and removes only its own placeho
     "@/src/services/roomService": {},
     "@/src/services/syncService": {},
     "@/src/services/outboxService": {},
-    "@/src/services/mediaService": {},
+    "@/src/services/mediaService": { mediaService: { isEnabled: () => true } },
     "@/src/services/cacheService": { cacheService: { canQueue: () => false } },
     "@/src/stores/roomOpenStats": {},
     "@/src/stores/authStore": { useAuthStore: Object.assign(select => select(auth), { getState: () => auth }) },
@@ -306,9 +306,9 @@ test("a failed reply propagates to the composer and removes only its own placeho
     "@/src/stores/roomStore": { useRoomStore: select => select(list()) },
     "./useRealtime": { useRealtimeMessages() {} },
   });
-  let send;
+  let send, sendAlbum;
   function Composer() {
-    send = useMessages("room").sendMessage;
+    ({ sendMessage: send, sendAlbum } = useMessages("room"));
     return null;
   }
   renderToString(React.createElement(Composer));
@@ -326,6 +326,11 @@ test("a failed reply propagates to the composer and removes only its own placeho
   ack.reject(new Error("offline"));
   await assert.rejects(pending, /offline/);
   assert.deepEqual(chat().messages.room, [row("parent")]);
+
+  // The media worker exists, but this account cannot use its SQLite queue.
+  messageService.sendAlbumMessage = async () => row("legacy");
+  await sendAlbum(["first.jpg", "second.jpg"]);
+  assert.ok(chat().messages.room.some(message => message.id === "legacy"));
 });
 
 test("Wave 1: SQLite restart, page replacement, pruning, album handoff and ACK", async t => {
@@ -420,7 +425,9 @@ test("Wave 1: RPC retries keep their UUID and never replay another owner's row",
       return { ...payload, sender_id: "me" };
     },
   };
+  let online = false;
   const { outboxService } = load("services/outboxService", {
+    "@/src/services/connectivity": { connectivity: { isOnline: () => online } },
     "@/src/lib/constants": { ...constants, FEATURE_OFFLINE_OUTBOX: true },
     "@/src/services/databaseService": { databaseService: { isReady: true, ownerId: "me", repositories: {} } },
     "@/src/services/cacheService": { cacheService },
@@ -429,12 +436,15 @@ test("Wave 1: RPC retries keep their UUID and never replay another owner's row",
     "@/src/lib/diagnostics": { diag: { gauge() {}, count() {}, observe() {} } },
   });
   await outboxService.resume();
+  assert.deepEqual(calls, []);
+  online = true;
+  await outboxService.resume();
   await outboxService.resume();
   assert.deepEqual(acknowledged, ["stable", "stable"]);
   assert.deepEqual(calls.map(c => [c.id, c.reply_to]), [["stable", "parent"], ["stable", "parent"]]);
 });
 
-test("Wave 1: web bypasses media, native waits for both uploads before a single handoff", async () => {
+test("Wave 1: web bypasses media, native checks ownership before reading and hands off once", async t => {
   const databaseService = { repositories: null, ownerId: null };
   const tasks = [];
   const completed = [];
@@ -456,10 +466,11 @@ test("Wave 1: web bypasses media, native waits for both uploads before a single 
     }),
     completeUploadsForMessage: async (_, photos) => { completed.push(photos); return true; },
   };
-  let wakes = 0;
+  let online = false, reads = 0, wakes = 0;
   const mocks = {
     "expo-crypto": require("node:crypto"),
-    "expo-file-system": { File: class { async arrayBuffer() { return new ArrayBuffer(1); } } },
+    "@/src/services/connectivity": { connectivity: { isOnline: () => online } },
+    "expo-file-system": { File: class { async arrayBuffer() { reads++; return new ArrayBuffer(1); } } },
     "expo-file-system/legacy": { documentDirectory: null },
     "@/src/lib/constants": constants,
     "@/src/lib/supabase": { supabase: { storage: { from: () => bucket } } },
@@ -487,10 +498,107 @@ test("Wave 1: web bypasses media, native waits for both uploads before a single 
   chat().addOptimisticMessage(album);
   await mediaService.enqueueMediaMessage(album, [{ kind: "image" }, { kind: "image" }]);
   await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reads, 0);
+  online = true;
+  mediaService.poke();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reads, 2);
   assert.equal(wakes, 1);
   assert.equal(completed.length, 1);
   assert.deepEqual(completed[0].map(a => a.url), [
     "https://example.org/room/album/0.jpg", "https://example.org/room/album/1.jpg",
   ]);
   assert.equal(chat().uploadProgress.album, undefined);
+
+  // Simulate a stale queue entry pointing outside the current staging directory.
+  const invalid = { ...tasks[0], remote_url: null, local_uri: "file:///other/private.jpg" };
+  tasks.splice(0, tasks.length, invalid);
+  let failed;
+  cacheService.markUploadFailed = async id => {
+    failed = id;
+    tasks.length = 0;
+  };
+  mocks["@/src/lib/diagnostics"].diag.event = () => {};
+  t.mock.method(console, "error", () => {});
+  mediaService.poke();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(failed, invalid.id);
+  assert.equal(reads, 2);
+  assert.equal(wakes, 1);
+});
+
+test("web reconnect wakes both workers and syncs once, stale completion cannot clear offline", async t => {
+  const browser = Object.assign(new EventTarget(), { navigator: { onLine: false } });
+  global.window = browser;
+  t.after(() => { delete global.window; });
+  const { connectivity } = load("services/connectivity", {
+    "react-native": { Platform: { OS: "web" } },
+  });
+  const calls = [];
+  const pending = Promise.withResolvers();
+  let cleanup;
+  const { useConnectivityMonitor } = load("hooks/useConnectivity", {
+    react: { useEffect(fn) { cleanup = fn(); } },
+    "@/src/services/connectivity": { connectivity },
+    "@/src/services/mediaService": { mediaService: { poke: () => calls.push("media") } },
+    "@/src/services/outboxService": { outboxService: { poke: () => calls.push("outbox") } },
+    "@/src/services/prefetchService": { prefetchService: {
+      pause: () => calls.push("pause"), resume: () => calls.push("resume"),
+    } },
+    "@/src/services/syncService": { syncService: {
+      syncNow(scope) { calls.push(scope); return pending.promise; },
+    } },
+  });
+  useConnectivityMonitor("me");
+  assert.equal(connectivity.status(), "waiting_network");
+  assert.equal(connectivity.isOnline(), false);
+  browser.dispatchEvent(new Event("online"));
+  browser.dispatchEvent(new Event("online"));
+  assert.equal(connectivity.status(), "updating");
+  assert.deepEqual(calls, ["pause", "resume", "outbox", "media", "rooms", "active-room"]);
+  browser.dispatchEvent(new Event("offline"));
+  pending.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(connectivity.status(), "waiting_network");
+  browser.dispatchEvent(new Event("online"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(connectivity.status(), "online");
+  cleanup();
+  const count = calls.length;
+  browser.dispatchEvent(new Event("offline"));
+  assert.equal(calls.length, count);
+});
+
+test("native NetInfo tolerates unknown reachability, refreshes on foreground and cleans up", async () => {
+  let emit, foreground, refreshes = 0, recoveries = 0;
+  const { connectivity } = load("services/connectivity", {
+    "react-native": { Platform: { OS: "ios" }, AppState: {
+      addEventListener(_, fn) { foreground = fn; return { remove() { foreground = null; } }; },
+    } },
+    "@react-native-community/netinfo": { default: {
+      addEventListener(fn) { emit = fn; return () => { emit = null; }; },
+      async refresh() { refreshes++; },
+    } },
+  });
+  const stop = connectivity.start(() => {}, async () => { recoveries++; });
+  emit({ isConnected: null, isInternetReachable: null });
+  assert.equal(connectivity.status(), "connecting");
+  emit({ isConnected: true, isInternetReachable: null });
+  assert.equal(connectivity.status(), "online");
+  assert.equal(recoveries, 0);
+  connectivity.setSocketDown(true);
+  assert.equal(connectivity.status(), "connecting");
+  assert.equal(connectivity.isOnline(), true);
+  emit({ isConnected: true, isInternetReachable: false });
+  assert.equal(connectivity.status(), "waiting_network");
+  connectivity.setSocketDown(false);
+  foreground("active");
+  assert.equal(refreshes, 1);
+  emit({ isConnected: true, isInternetReachable: true });
+  assert.equal(recoveries, 1);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(connectivity.status(), "online");
+  stop();
+  assert.equal(emit, null);
+  assert.equal(foreground, null);
 });

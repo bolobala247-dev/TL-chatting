@@ -5,6 +5,7 @@ import {
   OUTBOX_MAX_ATTEMPTS,
 } from "@/src/lib/constants";
 import { databaseService } from "@/src/services/databaseService";
+import { connectivity } from "@/src/services/connectivity";
 import { cacheService } from "@/src/services/cacheService";
 import { messageService } from "@/src/services/messageService";
 import { diag } from "@/src/lib/diagnostics";
@@ -63,7 +64,7 @@ function isPermanent(err: unknown): boolean {
 
   // HTTP status when the error carries one (PostgrestError / fetch wrappers).
   const status = Number(e?.status ?? e?.statusCode);
-  if (typeof status === "number") {
+  if (Number.isFinite(status)) {
     if (status === 401 || status === 408 || status === 429) return false; // timeout / rate limit
     if (status >= 400 && status < 500) return true; // other 4xx → permanent
     return false; // 5xx → transient
@@ -85,6 +86,7 @@ function errorText(err: unknown): string {
 // The outcome the head-first drain needs to decide whether the room unblocks.
 // `retry` carries the future time the head is now scheduled for (feeds timer).
 type SendOutcome =
+  | { kind: "offline" }
   | { kind: "sent" }
   | { kind: "failed" }
   | { kind: "retry"; nextAtMs: number };
@@ -168,6 +170,8 @@ async function handleSendError(
     return { kind: "failed" };
   }
 
+  if (!connectivity.isOnline()) return { kind: "offline" };
+
   // Transient: bump attempts; park once the cap is reached (§3.4).
   const nextAttempts = attempts + 1;
   if (nextAttempts >= OUTBOX_MAX_ATTEMPTS) {
@@ -228,7 +232,9 @@ async function drainRoom(items: OutboxItem[]): Promise<number | null> {
       return headAtMs;
     }
 
+    if (!connectivity.isOnline()) return null;
     const outcome = await attemptSend(item);
+    if (outcome.kind === "offline") return null;
     if (outcome.kind === "retry") {
       // Transient: head rescheduled → the room is blocked until then.
       return outcome.nextAtMs;

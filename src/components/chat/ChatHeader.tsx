@@ -3,6 +3,7 @@ import { useRouter } from "expo-router";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { Avatar } from "@/src/components/ui/Avatar";
+import { useConnectivity } from "@/src/hooks/useConnectivity";
 import { Icon } from "@/src/components/ui/Icon";
 
 interface ChatHeaderProps {
@@ -52,6 +53,7 @@ export function ChatHeader({
   onStartVideoCall,
 }: ChatHeaderProps) {
   const { t } = useTranslation("chat");
+  const { status } = useConnectivity();
   const router = useRouter();
 
   const lastSeenText = lastSeenAt ? formatLastSeen(t, lastSeenAt) : null;
@@ -90,8 +92,12 @@ export function ChatHeader({
         <Text className="font-sans-semibold text-body text-fg" numberOfLines={1}>
           {name}
         </Text>
-        <Text className="font-sans text-label text-fg-tertiary">
-          {subtitle}
+        <Text
+          numberOfLines={1}
+          accessibilityLiveRegion="polite"
+          className="font-sans text-caption text-fg-secondary"
+        >
+          {status === "online" ? subtitle : t(`connectivity.${status}`)}
         </Text>
       </Pressable>
 
