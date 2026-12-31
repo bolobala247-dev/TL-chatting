@@ -1,5 +1,6 @@
 import { useEffect, useCallback } from "react";
 import { useAuthStore } from "@/src/stores/authStore";
+import { prefetchService } from "@/src/services/prefetchService";
 import { useRoomStore } from "@/src/stores/roomStore";
 
 export function useRooms() {
@@ -18,6 +19,12 @@ export function useRooms() {
   }, [userId, fetchRooms]);
 
   useEffect(refresh, [refresh]);
+
+  // Launch often precedes the first room snapshot. Warm once it is available.
+  const hasRooms = rooms.length > 0;
+  useEffect(() => {
+    if (userId && hasRooms) prefetchService.warmRoomList();
+  }, [userId, hasRooms]);
 
   return { rooms, loading, error, refresh };
 }

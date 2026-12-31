@@ -65,6 +65,7 @@ export function useRealtimeMessages(roomId: string) {
   const userId = useAuthStore((s) => s.user?.id);
   useEffect(() => {
     if (!userId || !roomId) return;
+    const version = useAuthStore.getState().accountVersion;
     let disposed = false;
     let channel: RealtimeChannel | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -247,15 +248,16 @@ export function useRealtimeMessages(roomId: string) {
       // Presence rides this SAME room channel (Phase 10 §6): register the
       // sync/join/leave handlers BEFORE subscribe. Returns `built` unchanged
       // when FEATURE_PUSH_PRESENCE is off, so the channel stays byte-identical.
-      channel = presenceService.bindRoomChannel(built, roomId);
+      const subscribed = presenceService.bindRoomChannel(built);
+      channel = subscribed;
 
-      channel.subscribe((status) => {
-        if (disposed) return;
+      subscribed.subscribe((status) => {
+        if (disposed || channel !== subscribed || useAuthStore.getState().accountVersion !== version) return;
 
         if (status === "SUBSCRIBED") {
           // Begin broadcasting our own presence (visibility-gated; no-op when
           // the flag is off). Re-fires on reconnect → automatic re-track.
-          if (channel) presenceService.onSubscribed(channel, roomId);
+          presenceService.onSubscribed(subscribed, roomId, userId);
           if (hadDrop) {
             // Recover messages missed while offline. The room is resident
             // (the user is viewing it) → syncService takes the delta lane
@@ -265,6 +267,7 @@ export function useRealtimeMessages(roomId: string) {
             void syncService.syncNow({ room: roomId });
           }
         } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+          presenceService.detach(roomId, subscribed);
           hadDrop = true;
           scheduleReconnect();
         }
@@ -276,9 +279,7 @@ export function useRealtimeMessages(roomId: string) {
     return () => {
       disposed = true;
       clearTimeout(retryTimer);
-      // Stamp last-seen + drop the live read model for this room (no-op when
-      // FEATURE_PUSH_PRESENCE is off).
-      presenceService.detach(roomId);
+      presenceService.detach(roomId, channel);
       if (channel) supabase.removeChannel(channel);
     };
   }, [roomId, userId]);

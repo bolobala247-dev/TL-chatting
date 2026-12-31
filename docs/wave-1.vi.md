@@ -10,9 +10,9 @@ Hai cờ `FEATURE_OFFLINE_OUTBOX` và `FEATURE_MEDIA_PIPELINE` bật trong mã n
 | Album | Chép ảnh vào thư mục ứng dụng, ghi danh sách tác vụ, tải tối đa hai ảnh song song, chuyển sang hàng đợi tin khi có đủ URL từ xa. | Web hoặc thiếu thư mục/SQLite dùng `sendAlbumMessage`. Không tự gửi lại sau khi đóng trang. |
 | Khởi động | Chờ tài khoản và SQLite sẵn sàng rồi khôi phục hai hàng đợi. Tệp riêng theo người dùng. | Không đọc lại tệp dùng chung `talo-local.db`. Lần mở đầu sau nâng cấp cần mạng để lấy lại lịch sử. |
 | Sóng 2 | `FEATURE_LOCAL_SEARCH`, `FEATURE_SCROLL_RESTORE`, `FEATURE_SCROLL_TO_MESSAGE` đã bật trên `work`. SQLite hiển thị kết quả cục bộ trước, khi có mạng máy chủ trả trang đầy đủ. | Tìm kiếm qua máy chủ. DateSeparator nằm trong từng dòng tin nên chỉ số cuộn vẫn tính theo tin nhắn. |
-| Sóng 3 | `FEATURE_INTELLIGENT_PREFETCH`, `FEATURE_PUSH_PRESENCE` đều tắt. | Không tải trước hàng loạt. Dùng heartbeat và truy vấn trạng thái hiện tại. Khi thử bật sau này, chỉ phát trạng thái chung khi quyền là everyone. |
+| Sóng 3 | `FEATURE_INTELLIGENT_PREFETCH`, `FEATURE_PUSH_PRESENCE` đã bật trên `work`. Chỉ phát trạng thái trong phòng khi quyền `everyone` đã được xác nhận. | Giữ heartbeat 45 giây và đọc hồ sơ mỗi 30 giây khi app ở foreground. Không tải trước khi mất mạng. |
 
-Không bật bộ chẩn đoán thường trực. Không chạy thử lỗi giả trên hàng đợi thật. Bộ chaos bỏ qua khi có chủ sở hữu SQLite. Khi thử Sóng 2 trên thiết bị, kiểm tra tìm kiếm sau khi rời nhóm, vùng kết quả chưa được lưu cục bộ và vị trí nhảy qua nhiều ngày. Trước Sóng 3 cần đo pin, băng thông, quyền hiển thị và kết nối lại trên hai thiết bị.
+Không bật bộ chẩn đoán thường trực. Không chạy thử lỗi giả trên hàng đợi thật. Bộ chaos bỏ qua khi có chủ sở hữu SQLite. Khi thử Sóng 2 trên thiết bị, kiểm tra tìm kiếm sau khi rời nhóm, vùng kết quả chưa được lưu cục bộ và vị trí nhảy qua nhiều ngày. Khi kiểm thử Sóng 3 cần đo pin, băng thông, quyền hiển thị và kết nối lại trên hai thiết bị.
 
 ## Đối chiếu máy chủ
 

@@ -106,6 +106,24 @@ export async function loadJumpWindow(target: JumpTarget, current: () => boolean)
   return rows;
 }
 
+// A passive restore must not race the initial SQLite/server page. Explicit
+// search and notification targets can resolve even if the live page is empty.
+export function shouldWaitForLive(focus: ScrollFocusTarget | null, count: number) {
+  return !focus && count === 0;
+}
+
+export function sendFromLive<Args extends unknown[]>(
+  send: (...args: Args) => Promise<void>,
+  inHistory: boolean,
+  scrollToBottom: () => void
+) {
+  if (!inHistory) return send;
+  return (...args: Args) => {
+    scrollToBottom();
+    return send(...args);
+  };
+}
+
 export function useScrollManager(
   roomId: string,
   messages: MessageWithMeta[],
@@ -297,6 +315,7 @@ export function useScrollManager(
 
   useEffect(() => {
     if (!SCROLL_ACTIVE || (!focus && !hydrated)) return;
+    if (target && shouldWaitForLive(focus, messages.length)) return;
     const key = roomId + ":" + (focus?.messageId ?? "");
     if (opened.current === key) return;
     // Consume the initial anchor once. Writing a new anchor during scrolling
@@ -307,7 +326,7 @@ export function useScrollManager(
       roomId, messageId: target.messageId, createdAt: target.createdAt,
       source: focus ? "search" : "unread", highlight: !!focus,
     }, !focus);
-  }, [roomId, target, focus, hydrated, jump]);
+  }, [roomId, target, focus, hydrated, messages.length, jump]);
 
   useEffect(() => {
     if (!SCROLL_ACTIVE) return;

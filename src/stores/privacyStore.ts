@@ -7,6 +7,9 @@ import type {
 } from "@/src/types";
 
 interface PrivacyState {
+  // Public tracking requires a server-confirmed choice. Optimistic UI can
+  // revoke access immediately but must never grant it before the ACK.
+  confirmedPublic: boolean;
   settings: PrivacySettings | null;
   blocked: BlockedProfile[];
   loading: boolean;
@@ -23,36 +26,45 @@ interface PrivacyState {
   reset: () => void;
 }
 
+let settingsRequest = 0;
 export const usePrivacyStore = create<PrivacyState>((set, get) => ({
+  confirmedPublic: false,
   settings: null,
   blocked: [],
   loading: false,
   blockedLoading: false,
 
   fetchSettings: async (userId) => {
+    const request = ++settingsRequest;
     set({ loading: true });
     try {
       const settings = await privacyService.getSettings(userId);
-      set({ settings });
+      if (request === settingsRequest) {
+        set({ settings, confirmedPublic: settings?.online_visibility === "everyone" });
+      }
     } catch (error) {
       console.error("[PrivacyStore.fetchSettings]", error);
     } finally {
-      set({ loading: false });
+      if (request === settingsRequest) set({ loading: false });
     }
   },
 
   updateSettings: async (userId, updates) => {
+    const request = ++settingsRequest;
     const previous = get().settings;
+    set({ loading: false });
     // Optimistic: settings screen toggles feel instant, revert on error
     if (previous) {
       set({ settings: { ...previous, ...updates } as PrivacySettings });
     }
     try {
       const settings = await privacyService.updateSettings(userId, updates);
-      set({ settings });
+      if (request === settingsRequest) {
+        set({ settings, confirmedPublic: settings?.online_visibility === "everyone" });
+      }
     } catch (error) {
       console.error("[PrivacyStore.updateSettings]", error);
-      set({ settings: previous });
+      if (request === settingsRequest) set({ settings: previous });
       throw error;
     }
   },
@@ -86,6 +98,8 @@ export const usePrivacyStore = create<PrivacyState>((set, get) => ({
     }
   },
 
-  reset: () =>
-    set({ settings: null, blocked: [], loading: false, blockedLoading: false }),
+  reset: () => {
+    settingsRequest++;
+    set({ settings: null, confirmedPublic: false, blocked: [], loading: false, blockedLoading: false });
+  },
 }));

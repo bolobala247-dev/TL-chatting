@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
 import { AppState } from "react-native";
 import { useAuthStore } from "@/src/stores/authStore";
+import { usePresenceStore } from "@/src/stores/presenceStore";
 import { usePrivacyStore } from "@/src/stores/privacyStore";
 import { privacyService } from "@/src/services/privacyService";
 import {
+  FEATURE_PUSH_PRESENCE,
   PRESENCE_HEARTBEAT_MS,
   PEER_PRESENCE_POLL_MS,
-  FEATURE_PUSH_PRESENCE,
 } from "@/src/lib/constants";
 import type { PeerProfile } from "@/src/types";
 
@@ -26,6 +27,7 @@ export function usePresenceHeartbeat(enabled: boolean) {
     let interval: ReturnType<typeof setInterval> | null = null;
 
     const beat = () => {
+      if (!active || useAuthStore.getState().user?.id !== userId) return;
       privacyService
         .heartbeat(userId)
         .catch((err) => console.error("[usePresenceHeartbeat]", err));
@@ -34,10 +36,7 @@ export function usePresenceHeartbeat(enabled: boolean) {
     const start = () => {
       if (!active || interval) return;
       beat();
-      // Push presence (Phase 10 §9): user_presence is written on state
-      // transitions via presenceService, so the 45s heartbeat interval retires
-      // when the flag is on. The initial beat still seeds a fresh last_active.
-      if (FEATURE_PUSH_PRESENCE) return;
+      // The foreground heartbeat also covers the room list and other rooms.
       interval = setInterval(beat, PRESENCE_HEARTBEAT_MS);
     };
 
@@ -49,7 +48,7 @@ export function usePresenceHeartbeat(enabled: boolean) {
     };
 
     usePrivacyStore.getState().fetchSettings(userId);
-    start();
+    if (AppState.currentState === "active") start();
 
     // Pause the heartbeat in background so "online" reflects real activity
     const sub = AppState.addEventListener("change", (state) => {
@@ -69,7 +68,8 @@ export function usePresenceHeartbeat(enabled: boolean) {
 // the screen is mounted. Returns null until loaded (header falls back to
 // its member-count/offline copy).
 export function usePeerPresence(peerId: string | null | undefined) {
-  const [peer, setPeer] = useState<PeerProfile | null>(null);
+  const version = useAuthStore(s => s.accountVersion);
+  const [result, setResult] = useState<{ version: number; peer: PeerProfile | null } | null>(null);
   // Bumped by refresh() so block/unblock reflect immediately, not on next poll
   const [refreshKey, setRefreshKey] = useState(0);
 
@@ -77,18 +77,21 @@ export function usePeerPresence(peerId: string | null | undefined) {
 
   useEffect(() => {
     if (!peerId) {
-      setPeer(null);
+      setResult(null);
       return;
     }
 
     let cancelled = false;
+    let request = 0;
     let interval: ReturnType<typeof setInterval> | null = null;
 
     const fetchPeer = () => {
+      if (useAuthStore.getState().accountVersion !== version) return;
+      const id = ++request;
       privacyService
         .getPeerProfile(peerId)
         .then((data) => {
-          if (!cancelled) setPeer(data);
+          if (!cancelled && id === request) setResult({ version, peer: data });
         })
         .catch((err) => console.error("[usePeerPresence]", err));
     };
@@ -96,10 +99,7 @@ export function usePeerPresence(peerId: string | null | undefined) {
     const start = () => {
       if (cancelled || interval) return;
       fetchPeer();
-      // Push presence (Phase 10 §9): live online/away arrives via presenceStore
-      // (fed by the room presence channel), so the 30s poll retires when the
-      // flag is on. The initial fetch still seeds block state + last-seen.
-      if (FEATURE_PUSH_PRESENCE) return;
+      // A peer can leave this room while remaining active elsewhere.
       interval = setInterval(fetchPeer, PEER_PRESENCE_POLL_MS);
     };
 
@@ -110,7 +110,17 @@ export function usePeerPresence(peerId: string | null | undefined) {
       }
     };
 
-    start();
+    if (AppState.currentState === "active") start();
+
+    // Leaving a channel does not imply going offline. Refresh the private
+    // profile immediately rather than waiting up to a full polling interval.
+    const unsubscribe = FEATURE_PUSH_PRESENCE
+      ? usePresenceStore.subscribe((state, previous) => {
+          if (AppState.currentState === "active" && previous.byUser[peerId] && !state.byUser[peerId]) {
+            fetchPeer();
+          }
+        })
+      : undefined;
 
     // Pause polling in background (same gating as the own heartbeat) —
     // otherwise every open chat keeps hitting get_peer_profile while
@@ -122,10 +132,12 @@ export function usePeerPresence(peerId: string | null | undefined) {
 
     return () => {
       cancelled = true;
+      unsubscribe?.();
       stop();
       sub.remove();
     };
-  }, [peerId, refreshKey]);
+  }, [peerId, refreshKey, version]);
 
-  return { peer, refresh };
+  const peer = result?.version === version ? result.peer : null;
+  return { peer: peer?.id === peerId ? peer : null, refresh };
 }

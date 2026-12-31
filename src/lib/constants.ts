@@ -258,13 +258,13 @@ export const JUMP_LOAD_TIMEOUT_MS = 6000;
 // concurrency-bounded scheduler speculatively warms rooms/messages/media/search
 // by DELEGATING to existing services (it issues no new queries and owns no
 // data). INDEPENDENT of FEATURE_PUSH_PRESENCE. Rollback = flip false.
-export const FEATURE_INTELLIGENT_PREFETCH = false;
+export const FEATURE_INTELLIGENT_PREFETCH = true;
 // Master flag for push-based presence. false ⇒ the existing 45s heartbeat +
 // 30s peer poll run exactly as today. true ⇒ presence rides the existing
 // room:${id} Realtime channel (track/leave/sync), the presenceStore is the
-// live read model, and user_presence is written only on state transitions.
+// live read model. The private heartbeat and peer poll remain active across rooms.
 // INDEPENDENT of FEATURE_INTELLIGENT_PREFETCH. Rollback = flip false.
-export const FEATURE_PUSH_PRESENCE = false;
+export const FEATURE_PUSH_PRESENCE = true;
 
 // How many top rooms (list order: bookmarked-first, then last_message_at) the
 // launch/list warm set covers. "Top N" is the cheapest recency predictor.
@@ -283,10 +283,6 @@ export const PREFETCH_LOW_BATTERY_PCT = 20;
 export const ROOM_OPEN_STATS_MAX = 100;
 // Persisted-blob schema version; a mismatch discards the stats (disposable).
 export const ROOM_OPEN_STATS_SCHEMA_VERSION = 1;
-
-// Inactivity (no touch/scroll/typing) after which the local presence broadcast
-// degrades online → away via a re-track (not a network poll).
-export const PRESENCE_AWAY_MS = 60000;
 
 // ============================================
 // 1:1 voice calling (WebRTC over Supabase Realtime signaling)

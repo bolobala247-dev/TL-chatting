@@ -208,7 +208,12 @@ test("one auth subscription restores the session without blocking on the profile
   const store = { getState: () => ({ reset() { resets++; } }) };
   const anchors = anchorStore();
   const { useJumpStore } = load("stores/jumpStore", { "@/src/lib/constants": constants });
+  const stats = openStats();
+  let cancelled = 0, presenceResets = 0;
   const { useAuthStore } = load("stores/authStore", {
+    "@/src/services/prefetchService": { prefetchService: { cancelAll() { cancelled++; } } },
+    "@/src/services/presenceService": { presenceService: { reset() { presenceResets++; } } },
+    "@/src/stores/roomOpenStats": { useRoomOpenStats: stats },
     "@/src/stores/scrollAnchorStore": anchors,
     "expo-linking": {},
     "@/src/lib/constants": constants,
@@ -229,8 +234,11 @@ test("one auth subscription restores the session without blocking on the profile
   notify("INITIAL_SESSION", { user: { id: "A" } });
   assert.equal(auth().initialized, true);
   const request = auth().fetchProfile();
+  stats.getState().recordOpen("private");
   notify("TOKEN_REFRESHED", { user: { id: "A" } });
   assert.equal(wipes, 0);
+  assert.deepEqual(stats.getState().topRoomIds(1), ["private"]);
+  assert.equal(cancelled, 1);
   anchors.useScrollAnchorStore.getState().setAnchor(anchorRow());
   assert.ok(anchors.useScrollAnchorStore.getState().anchors.room);
   useJumpStore.getState().pushHistory("room", "bottom");
@@ -244,6 +252,10 @@ test("one auth subscription restores the session without blocking on the profile
   assert.equal(anchors.useScrollAnchorStore.getState().ownerId, "B");
   assert.deepEqual(anchors.useScrollAnchorStore.getState().anchors, {});
   assert.equal(wipes, 1);
+  assert.equal(cancelled, 3);
+  assert.equal(presenceResets, 3);
+  assert.equal(stats.getState().ownerId, "B");
+  assert.deepEqual(stats.getState().stats, {});
   assert.equal(resets, 3);
   assert.deepEqual(useJumpStore.getState().historyByRoom, {});
   assert.deepEqual(useJumpStore.getState().highlightByRoom, {});
@@ -872,4 +884,218 @@ test("Wave 2: delta updates a detached recall without moving the target, bottom 
   chat().setHistory("room");
   assert.equal(chat().history.room, undefined);
   assert.equal(chat().messages.room[0].id, "new");
+});
+
+function openStats(storage = new Map()) {
+  return load("stores/roomOpenStats", {
+    "@/src/lib/constants": constants,
+    "@react-native-async-storage/async-storage": { __esModule: true, default: {
+      getItem: key => storage.get(key) ?? null,
+      setItem: (key, value) => storage.set(key, value),
+    } },
+  }).useRoomOpenStats;
+}
+
+test("Wave 3: room frequency survives a reload only for its owner", async () => {
+  const disk = new Map();
+  const stats = openStats(disk);
+  stats.getState().setOwner("A");
+  stats.getState().recordOpen("private");
+  const restored = openStats(disk);
+  assert.deepEqual(restored.getState().topRoomIds(1), ["private"]);
+  const pending = Promise.withResolvers();
+  const late = openStats({ get: () => pending.promise, set() {} });
+  late.getState().setOwner("B");
+  pending.resolve(disk.get("talo-room-open-stats"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(late.getState().stats, {});
+  restored.getState().setOwner("B");
+  assert.deepEqual(openStats(disk).getState().stats, {});
+  restored.getState().recordOpen("b-room");
+  restored.getState().setOwner(null);
+  assert.deepEqual(openStats(disk).getState().stats, {});
+});
+
+test("Wave 2: text, album and poll leave history before sending; passive restore waits for live", async () => {
+  const { sendFromLive, shouldWaitForLive, renderedIndex } = load("hooks/useScrollManager", {
+    "react-native": {}, "expo-router": {}, "@/src/lib/constants": constants,
+    "@/src/services/cacheService": {}, "@/src/services/messageService": {},
+    "@/src/lib/jumpBus": {}, "@/src/stores/authStore": {}, "@/src/stores/chatStore": {},
+    "@/src/stores/jumpStore": {}, "@/src/stores/roomStore": {}, "@/src/stores/scrollAnchorStore": {},
+  });
+  const { chat } = stores();
+  assert.equal(shouldWaitForLive(null, 0), true);
+  assert.equal(shouldWaitForLive(anchorRow(), 0), false);
+  const live = [row("new", 3), row("anchor", 2)];
+  chat().setRoomMessages("room", live);
+  assert.equal(shouldWaitForLive(null, live.length), false);
+  assert.equal(renderedIndex(live, "anchor"), 0);
+  const bottom = () => chat().setHistory("room");
+  for (const args of [["text", [], "parent"], [["image.jpg"]], ["question", ["a", "b"]]]) {
+    chat().setHistory("room", [row("old")]);
+    const send = async (...received) => {
+      assert.equal(chat().history.room, undefined);
+      assert.deepEqual(received, args);
+      assert.equal(chat().messages.room, live);
+    };
+    await sendFromLive(send, true, bottom)(...args);
+    assert.equal(sendFromLive(send, false, bottom), send);
+  }
+});
+
+function appLifecycle() {
+  const listeners = new Set();
+  return {
+    currentState: "active",
+    addEventListener(_, cb) { listeners.add(cb); return { remove: () => listeners.delete(cb) }; },
+    change(state) { this.currentState = state; for (const cb of listeners) cb(state); },
+  };
+}
+
+test("Wave 3: offline, gestures and account changes fence deferred and running prefetch", async () => {
+  const app = appLifecycle();
+  const deferred = [];
+  let online = false;
+  const stats = openStats();
+  stats.getState().setOwner("A");
+  const pending = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const written = [];
+  const { prefetchService: prefetch } = load("services/prefetchService", {
+    "react-native": { AppState: app, InteractionManager: {
+      runAfterInteractions: fn => deferred.push(fn),
+    } },
+    "expo-image": {},
+    "@/src/lib/constants": constants,
+    "@/src/lib/diagnostics": { diag: { count() {}, observe() {}, gauge() {} } },
+    "@/src/services/connectivity": { connectivity: { isOnline: () => online } },
+    "@/src/stores/roomOpenStats": { useRoomOpenStats: stats },
+    "@/src/stores/roomStore": { useRoomStore: { getState: () => ({ rooms: [room("room")] }) } },
+    "@/src/stores/chatStore": { useChatStore: { getState: stores().chat } },
+    "@/src/services/cacheService": { cacheService: {
+      canQueue: () => true, getRoomMessages: async () => [], saveMessages: rows => written.push(rows),
+    } },
+    "@/src/services/messageService": { messageService: {
+      getMessages: (_, __, signal) => { started.resolve(signal); return pending.promise; },
+    } },
+  });
+  let runs = 0;
+  const task = { key: "one", scope: "list", tier: "HIGH", run: async () => { runs++; } };
+  prefetch.schedule(task);
+  assert.equal(deferred.length, 0);
+  online = true;
+  prefetch.resume();
+  prefetch.noteActivity();
+  deferred.shift()();
+  assert.equal(runs, 0);
+  prefetch.cancelAll();
+  prefetch.schedule(task);
+  online = false;
+  deferred.shift()();
+  assert.equal(runs, 0);
+  online = true;
+  prefetch.warmRoom("room", { tier: "CRITICAL" });
+  const signal = await started.promise;
+  prefetch.cancelAll();
+  stats.getState().setOwner("B");
+  assert.equal(signal.aborted, true);
+  pending.resolve([row("private")]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(written, []);
+  prefetch.schedule(task);
+  prefetch.cancelScope("list");
+  deferred.shift()();
+  assert.equal(runs, 0);
+  prefetch.schedule(task);
+  deferred.shift()();
+  assert.equal(runs, 1);
+  prefetch.cancelAll();
+});
+
+test("Wave 3: foreground heartbeat and peer checks continue past 75s outside a shared room", t => {
+  t.mock.timers.enable({ apis: ["setInterval", "Date"], now: 100000 });
+  const app = appLifecycle();
+  const cleanups = [];
+  const beats = [], checks = [];
+  const presence = load("stores/presenceStore");
+  const auth = { user: { id: "B" }, accountVersion: 2 };
+  const hooks = load("hooks/usePresence", {
+    react: { useEffect(fn) { cleanups.push(fn()); }, useState: v => [v, () => {}], useCallback: fn => fn },
+    "react-native": { AppState: app },
+    "@/src/lib/constants": constants,
+    "@/src/stores/authStore": { useAuthStore: Object.assign(fn => fn(auth), { getState: () => auth }) },
+    "@/src/stores/presenceStore": presence,
+    "@/src/stores/privacyStore": { usePrivacyStore: { getState: () => ({ fetchSettings() {} }) } },
+    "@/src/services/privacyService": { privacyService: {
+      heartbeat: async id => beats.push([id, Date.now()]),
+      getPeerProfile: async id => checks.push(id),
+    } },
+  });
+  hooks.usePresenceHeartbeat(true);
+  hooks.usePeerPresence("A");
+  for (let i = 0; i < 10; i++) {
+    t.mock.timers.tick(10000);
+    assert.ok(Date.now() - beats.at(-1)[1] < 75000);
+  }
+  assert.equal(beats.length, 3);
+  assert.equal(checks.length, 4);
+  app.change("background");
+  t.mock.timers.tick(100000);
+  assert.equal(beats.length, 3);
+  assert.equal(checks.length, 4);
+  app.change("active");
+  assert.equal(beats.length, 4);
+  presence.usePresenceStore.getState().setFromMetas([{ user_id: "A", state: "online" }]);
+  presence.usePresenceStore.getState().reset();
+  assert.equal(checks.length, 6);
+  cleanups.forEach(stop => stop());
+});
+
+test("Wave 3: presence requires confirmed everyone, revokes immediately and ignores stale channels", async () => {
+  const app = appLifecycle();
+  const pending = Promise.withResolvers();
+  const { usePrivacyStore } = load("stores/privacyStore", {
+    "@/src/services/privacyService": { privacyService: {
+      getSettings: async id => ({ user_id: id, online_visibility: "contacts" }),
+      updateSettings: (user_id, updates) => updates.online_visibility === "everyone"
+        ? pending.promise : Promise.resolve({ user_id, ...updates }),
+    } },
+  });
+  const { usePresenceStore } = load("stores/presenceStore");
+  const { presenceService } = load("services/presenceService", {
+    "react-native": { AppState: app },
+    "expo-crypto": require("node:crypto"),
+    "@/src/lib/constants": constants,
+    "@/src/stores/privacyStore": { usePrivacyStore },
+    "@/src/stores/presenceStore": { usePresenceStore },
+  });
+  const tracks = [];
+  let emit, untracks = 0;
+  const channel = {
+    on(_, __, fn) { emit = fn; return this; },
+    async track(meta) { tracks.push(meta); return "ok"; },
+    async untrack() { untracks++; },
+    presenceState: () => ({ peer: [{ user_id: "B", device_id: "device", state: "online" }] }),
+  };
+  presenceService.bindRoomChannel(channel);
+  presenceService.onSubscribed(channel, "room", "A");
+  assert.equal(usePresenceStore.getState().statusOf("B"), "online");
+  const privacy = usePrivacyStore.getState();
+  await privacy.fetchSettings("A");
+  const save = privacy.updateSettings("A", { online_visibility: "everyone" });
+  assert.equal(tracks.length, 0);
+  pending.resolve({ user_id: "A", online_visibility: "everyone" });
+  await save;
+  assert.equal(tracks.length, 1);
+  assert.equal(tracks[0].last_active_at, undefined);
+  app.change("background");
+  assert.equal(untracks, 1);
+  app.change("active");
+  assert.equal(tracks.length, 2);
+  await privacy.updateSettings("A", { online_visibility: "nobody" });
+  assert.equal(untracks, 2);
+  presenceService.reset();
+  emit();
+  assert.equal(usePresenceStore.getState().statusOf("B"), "offline");
+  assert.equal(tracks.length, 2);
 });

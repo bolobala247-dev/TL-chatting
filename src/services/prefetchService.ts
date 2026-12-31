@@ -10,32 +10,16 @@ import {
   PREFETCH_IDLE_DELAY_MS,
 } from "@/src/lib/constants";
 import { cacheService } from "@/src/services/cacheService";
-import { syncService } from "@/src/services/syncService";
+import { connectivity } from "@/src/services/connectivity";
+import { messageService } from "@/src/services/messageService";
+import { useChatStore } from "@/src/stores/chatStore";
 import { diag } from "@/src/lib/diagnostics";
 import { useRoomStore } from "@/src/stores/roomStore";
 import { useRoomOpenStats } from "@/src/stores/roomOpenStats";
 import type { MessageAttachment, MessageWithMeta } from "@/src/types";
 
-/**
- * Centralized prefetch scheduler (Phase 10 — design §8).
- *
- * A single module-level singleton (same idiom as `syncService`) that is the
- * only place deciding execution order and concurrency for speculative warming.
- * It owns NO data and issues NO new queries — every task's `run` delegates to
- * existing services (`cacheService`, `syncService`, `Image.prefetch`), so RLS,
- * coalescing, cursors, dedup and caps are all inherited.
- *
- * Three contracts keep it safe to call from any seam:
- *  - Zero-cost when disabled: with FEATURE_INTELLIGENT_PREFETCH off every public
- *    method's first statement is the flag check, so a trigger is one boolean read
- *    and behavior is byte-identical to today.
- *  - Never load-bearing: no correctness path depends on a prefetch having run;
- *    cancelling/failing any task only falls back to the on-demand path.
- *  - Never blocks render: all work is fire-and-forget off the commit path,
- *    non-CRITICAL tasks run inside `InteractionManager.runAfterInteractions`, and
- *    the pump yields between tasks so a long queue can't monopolize the JS thread.
- */
-
+// Speculative work is isolated from foreground sync and never swaps a chat
+// window or advances a cursor. The scheduler owns only disposable requests.
 export type PrefetchTier = "CRITICAL" | "HIGH" | "NORMAL" | "LOW" | "IDLE";
 type PrefetchLane = "data" | "media";
 
@@ -59,38 +43,37 @@ const TIER_RANK: Record<PrefetchTier, number> = {
   IDLE: 4,
 };
 
-// LOW/IDLE tiers only drain during idle gaps (§8.5).
-function isIdleTier(tier: PrefetchTier): boolean {
-  return tier === "LOW" || tier === "IDLE";
-}
-
-// ---------------------------------------------------------------------------
-// Queue + run state
-// ---------------------------------------------------------------------------
 const queue: PrefetchTask[] = [];
-const controllers = new Map<string, AbortController>(); // key → in-flight signal
-const activeKeys = new Set<string>(); // queued OR running (dedup authority)
-const running: Record<PrefetchLane, number> = { data: 0, media: 0 };
+const running = new Map<string, { task: PrefetchTask; controller: AbortController }>();
 const laneCap: Record<PrefetchLane, number> = {
   data: PREFETCH_MAX_CONCURRENT,
   media: PREFETCH_MEDIA_MAX_CONCURRENT,
 };
 
-// Foreground and network availability are independent gates.
 let paused = false;
-let lastScheduleAt = 0;
+let quietUntil = 0;
 let idleTimer: ReturnType<typeof setTimeout> | undefined;
 let appStateBound = false;
 
-function laneOf(task: PrefetchTask): PrefetchLane {
-  return task.lane ?? "data";
+function available() {
+  return !paused && connectivity.isOnline() && AppState.currentState === "active";
 }
 
-function bindAppState(): void {
+function ready(signal: AbortSignal) {
+  return !signal.aborted && available() && Date.now() >= quietUntil;
+}
+
+function abortRunning() {
+  for (const { controller } of running.values()) controller.abort();
+  running.clear();
+}
+
+function bindAppState() {
   if (appStateBound) return;
   appStateBound = true;
-  AppState.addEventListener("change", (state) => {
+  AppState.addEventListener("change", state => {
     if (state === "active") pump();
+    else abortRunning();
   });
 }
 
@@ -103,66 +86,54 @@ function enqueue(task: PrefetchTask): void {
 }
 
 function pump(): void {
-  if (paused || (AppState.currentState && AppState.currentState !== "active")) return;
+  if (!available() || queue.length === 0) return;
+  const delay = quietUntil - Date.now();
+  if (delay > 0) {
+    if (!idleTimer) idleTimer = setTimeout(() => {
+      idleTimer = undefined;
+      pump();
+    }, delay);
+    return;
+  }
 
-  // Idle-tier gating: LOW/IDLE only after a quiet debounce (§8.5). If the head
-  // eligible task is idle-tier and we're still inside the debounce, re-pump later.
-  for (let i = 0; i < queue.length; i++) {
+  const counts = { data: 0, media: 0 };
+  for (const { task } of running.values()) counts[task.lane ?? "data"]++;
+  for (let i = 0; i < queue.length;) {
     const task = queue[i];
-    const lane = laneOf(task);
-    if (running[lane] >= laneCap[lane]) continue;
-
-    if (isIdleTier(task.tier)) {
-      const quietFor = Date.now() - lastScheduleAt;
-      if (quietFor < PREFETCH_IDLE_DELAY_MS) {
-        clearTimeout(idleTimer);
-        idleTimer = setTimeout(pump, PREFETCH_IDLE_DELAY_MS - quietFor);
-        continue;
-      }
+    const lane = task.lane ?? "data";
+    if (counts[lane] >= laneCap[lane]) {
+      i++;
+      continue;
     }
-
     queue.splice(i, 1);
-    void start(task);
-    i = -1; // restart scan — lane counts changed
+    counts[lane]++;
+    start(task);
   }
 }
 
-async function start(task: PrefetchTask): Promise<void> {
-  const lane = laneOf(task);
-  running[lane] += 1;
-
+function start(task: PrefetchTask) {
   const controller = new AbortController();
-  controllers.set(task.key, controller);
-
+  running.set(task.key, { task, controller });
   const execute = async () => {
     const started = Date.now();
     try {
-      await task.run(controller.signal);
+      if (ready(controller.signal)) await task.run(controller.signal);
     } catch (err) {
-      console.error(`[prefetchService] ${task.key}`, err);
+      if (!controller.signal.aborted) console.error(`[prefetchService] ${task.key}`, err);
     } finally {
-      controllers.delete(task.key);
-      activeKeys.delete(task.key);
-      running[lane] -= 1;
-      diag.observe("prefetch.duration.ms", Date.now() - started, {
-        tier: task.tier,
-      });
-      diag.gauge("prefetch.running", running.data + running.media);
-      // Yield so a long queue never monopolizes the JS thread (§8.4).
-      setTimeout(pump, 0);
+      // A cancelled job can finish after another account scheduled the same key.
+      if (running.get(task.key)?.controller === controller) {
+        running.delete(task.key);
+        diag.observe("prefetch.duration.ms", Date.now() - started, { tier: task.tier });
+        diag.gauge("prefetch.running", running.size);
+        setTimeout(pump, 0);
+      }
     }
   };
-
-  // CRITICAL may start immediately (still async); everything else defers behind
-  // active gestures/animations so user work always wins (§8.4).
-  if (task.tier === "CRITICAL") {
-    void execute();
-  } else {
-    InteractionManager.runAfterInteractions(() => void execute());
-  }
+  if (task.tier === "CRITICAL") void execute();
+  else InteractionManager.runAfterInteractions(() => void execute());
 }
 
-// ---------------------------------------------------------------------------
 // Warm-set selection (recency + frequency + bookmarked, §2)
 // ---------------------------------------------------------------------------
 let lastListKeys: string[] = [];
@@ -177,10 +148,7 @@ function computeWarmRoomIds(): string[] {
   for (let i = 0; i < rooms.length && ids.size < PREFETCH_ROOM_WARM_COUNT; i++) {
     ids.add(rooms[i].room_id);
   }
-  // Bookmarked rooms are always warm (explicit intent, §2.4).
-  for (const r of rooms) {
-    if (r.bookmarked_at) ids.add(r.room_id);
-  }
+  // The list already puts bookmarks first. Bound the batch even for many pins.
   // Blend in up to 2 "frequent but not recent" rooms (§2.3), still visible.
   const frequent = useRoomOpenStats.getState().topRoomIds(2);
   for (const id of frequent) {
@@ -195,18 +163,24 @@ function computeWarmRoomIds(): string[] {
 
 function roomWarmRun(roomId: string) {
   return async (signal: AbortSignal): Promise<void> => {
-    // 1) A fresh disk window with a cursor is "warm enough" — skip network.
-    const cached = await cacheService.getRoomMessages(roomId, MESSAGES_PER_PAGE);
-    if (signal.aborted) return;
-    const sync = await cacheService.getSyncState(roomId);
-    if (signal.aborted) return;
-    if (cached.length > 0 && sync?.last_synced_at) {
+    const ownerId = useRoomOpenStats.getState().ownerId;
+    // Only warm cold SQLite rooms. Web and an active room already have an
+    // on-demand network path. Never run a second full sync against that path.
+    const eligible = () => !!ownerId && ready(signal) && cacheService.canQueue(ownerId) &&
+      useRoomOpenStats.getState().ownerId === ownerId &&
+      useRoomStore.getState().rooms.some(room => room.room_id === roomId) &&
+      useChatStore.getState().activeRoomId !== roomId &&
+      !useChatStore.getState().loadingByRoom[roomId] &&
+      !useChatStore.getState().history[roomId];
+    if (!eligible()) return;
+    const cached = await cacheService.getRoomMessages(roomId, 1);
+    if (!eligible()) return;
+    if (cached.length) {
       diag.count("prefetch.hit", 1, { kind: "room" });
       return;
     }
-    // 2) Otherwise route through syncService — same path (and cursor) a real
-    //    open takes, just earlier; coalesced so a real open reuses this pull.
-    await syncService.syncNow({ room: roomId });
+    const rows = await messageService.getMessages(roomId, undefined, signal);
+    if (eligible() && rows.length) cacheService.saveMessages(rows);
   };
 }
 
@@ -225,6 +199,19 @@ function collectImageUrls(rows: MessageWithMeta[]): string[] {
   return urls;
 }
 
+// expo-image has no cancellation API for an already dispatched prefetch.
+// Issue one URL per lane, checking the account/task fence between images.
+async function warmImages(rows: MessageWithMeta[], signal: AbortSignal) {
+  for (const url of collectImageUrls(rows)) {
+    if (!ready(signal)) return;
+    try {
+      await Image.prefetch(url);
+    } catch {
+      // Optional disk warming must not block the next thumbnail.
+    }
+  }
+}
+
 export const prefetchService = {
   /**
    * Enqueue a task (fire-and-forget). De-dupes by `key`. No-op when the flag is
@@ -232,14 +219,15 @@ export const prefetchService = {
    */
   schedule(task: PrefetchTask): void {
     if (!FEATURE_INTELLIGENT_PREFETCH) return;
-    if (activeKeys.has(task.key)) {
+    if (running.has(task.key) || queue.some(item => item.key === task.key)) {
       diag.count("prefetch.deduped", 1, { tier: task.tier });
       return;
     }
     bindAppState();
-    activeKeys.add(task.key);
     enqueue(task);
-    lastScheduleAt = Date.now();
+    if (task.tier === "LOW" || task.tier === "IDLE") {
+      quietUntil = Date.now() + PREFETCH_IDLE_DELAY_MS;
+    }
     diag.count("prefetch.scheduled", 1, { tier: task.tier });
     pump();
   },
@@ -249,31 +237,33 @@ export const prefetchService = {
     if (!FEATURE_INTELLIGENT_PREFETCH) return;
     const idx = queue.findIndex((t) => t.key === key);
     if (idx !== -1) queue.splice(idx, 1);
-    controllers.get(key)?.abort();
-    controllers.delete(key);
-    activeKeys.delete(key);
+    running.get(key)?.controller.abort();
+    running.delete(key);
     diag.count("prefetch.cancelled", 1);
+    if (queue.length) setTimeout(pump, 0);
   },
 
-  /** Abort/drop every task in a cancellation group (e.g. on room switch). */
   cancelScope(scope: string): void {
     if (!FEATURE_INTELLIGENT_PREFETCH) return;
-    for (let i = queue.length - 1; i >= 0; i--) {
-      if (queue[i].scope === scope) {
-        activeKeys.delete(queue[i].key);
-        queue.splice(i, 1);
-      }
+    for (const task of [...queue, ...Array.from(running.values(), entry => entry.task)]) {
+      if (task.scope === scope) this.cancel(task.key);
     }
-    for (const [key, controller] of controllers) {
-      // Best-effort: controllers don't carry scope, so match by the key prefix
-      // convention `scope:...` used by the factories below.
-      if (key.startsWith(`${scope}:`) || key === scope) {
-        controller.abort();
-        controllers.delete(key);
-        activeKeys.delete(key);
-      }
-    }
-    diag.count("prefetch.cancelled", 1, { scope });
+  },
+
+  cancelAll(): void {
+    clearTimeout(idleTimer);
+    idleTimer = undefined;
+    quietUntil = 0;
+    queue.length = 0;
+    lastListKeys = [];
+    abortRunning();
+  },
+
+  noteActivity(): void {
+    if (!FEATURE_INTELLIGENT_PREFETCH) return;
+    quietUntil = Date.now() + PREFETCH_IDLE_DELAY_MS;
+    if (running.size) abortRunning();
+    if (queue.length && !idleTimer) pump();
   },
 
   // -------------------------------------------------------------------------
@@ -304,7 +294,7 @@ export const prefetchService = {
       if (!ids.includes(prev)) this.cancel(`room:${prev}`);
     }
     lastListKeys = ids;
-    for (const id of ids) this.warmRoom(id, { tier: "HIGH", scope: "list" });
+    for (const id of ids) this.warmRoom(id, { tier: "LOW", scope: "list" });
   },
 
   /** Warm the window around a search-jump target (Phase 9 `?focus=&at=`). */
@@ -314,18 +304,16 @@ export const prefetchService = {
       key: `search:${roomId}:${at}`,
       scope: `room:${roomId}`,
       tier: "HIGH",
+      lane: "media",
       run: async (signal) => {
         const win = await cacheService.getRoomMessagesAround(
           roomId,
           at,
           MESSAGES_PER_PAGE
         );
-        if (signal.aborted) return;
-        if (win.length > 0) {
-          diag.count("prefetch.hit", 1, { kind: "search" });
-          return;
-        }
-        await syncService.syncNow({ room: roomId });
+        if (!ready(signal)) return;
+        // The jump pipeline owns around-fetch. Only warm cached thumbnails.
+        await warmImages(win, signal);
       },
     });
   },
@@ -347,14 +335,8 @@ export const prefetchService = {
           roomId,
           MESSAGES_PER_PAGE
         );
-        if (signal.aborted) return;
-        const urls = collectImageUrls(rows);
-        if (urls.length === 0) return;
-        try {
-          await Image.prefetch(urls);
-        } catch {
-          // best-effort cache warm only
-        }
+        if (!ready(signal)) return;
+        await warmImages(rows, signal);
       },
     });
   },
@@ -371,6 +353,7 @@ export const prefetchService = {
   /** Suspend draining (AppState background / NetInfo offline / low battery). */
   pause(): void {
     paused = true;
+    abortRunning();
   },
 
   /** Resume draining and re-pump. */

@@ -11,6 +11,9 @@ import { profileService } from "@/src/services/profileService";
 import { removeCurrentPushRegistration } from "@/src/services/notificationService";
 import { cacheService } from "@/src/services/cacheService";
 import { outboxService } from "@/src/services/outboxService";
+import { prefetchService } from "@/src/services/prefetchService";
+import { presenceService } from "@/src/services/presenceService";
+import { useRoomOpenStats } from "@/src/stores/roomOpenStats";
 import { mediaService } from "@/src/services/mediaService";
 import { OUTBOX_LOGOUT_DRAIN_MS } from "@/src/lib/constants";
 import { useChatStore } from "@/src/stores/chatStore";
@@ -61,6 +64,9 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     const user = session?.user ?? null;
     if (previous !== user?.id) {
       profileRequest++;
+      prefetchService.cancelAll();
+      presenceService.reset();
+      useRoomOpenStats.getState().setOwner(user?.id ?? null);
       useScrollAnchorStore.getState().setOwner(user?.id ?? null);
       if (previous) {
         // Includes expired sessions and password recovery, not just the

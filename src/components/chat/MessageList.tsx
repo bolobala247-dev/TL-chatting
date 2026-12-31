@@ -12,6 +12,7 @@ import { useTranslation } from "react-i18next";
 import { FlashList, type FlashListRef, type ViewToken } from "@shopify/flash-list";
 import { MessageBubble, type MessageLayout } from "./MessageBubble";
 import { DateSeparator } from "./DateSeparator";
+import { prefetchService } from "@/src/services/prefetchService";
 import { useAuthStore } from "@/src/stores/authStore";
 import { buildMessageRows, type MessageRow } from "@/src/lib/messageRows";
 import { getSeenWatermark } from "@/src/lib/receipts";
@@ -131,6 +132,11 @@ export const MessageList = memo(function MessageList({
     ]
   );
 
+  const handleScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    prefetchService.noteActivity();
+    onScroll?.(event);
+  }, [onScroll]);
+
   const renderHeader = useCallback(() => {
     if (!loading || messages.length === 0) return null;
     return (
@@ -181,7 +187,7 @@ export const MessageList = memo(function MessageList({
       getItemType={getItemType}
       extraData={seenWatermark}
       initialScrollIndex={initialScrollIndex}
-      onScroll={onScroll}
+      onScroll={handleScroll}
       scrollEventThrottle={onScroll ? 16 : undefined}
       onViewableItemsChanged={onViewableItemsChanged}
       viewabilityConfig={viewabilityConfig}

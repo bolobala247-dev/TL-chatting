@@ -10,6 +10,7 @@ import Animated, {
 } from "react-native-reanimated";
 import { useTranslation } from "react-i18next";
 import { useTypingIndicator } from "@/src/hooks/useTypingIndicator";
+import { prefetchService } from "@/src/services/prefetchService";
 import { scheduledMessageService } from "@/src/services/scheduledMessageService";
 import { draftKey, useDraftStore } from "@/src/stores/draftStore";
 import {
@@ -118,6 +119,7 @@ export const ChatComposer = memo(function ChatComposer({
 
   const handleChangeText = useCallback(
     (text: string) => {
+      prefetchService.noteActivity();
       updateInputText(text);
       clearTimeout(draftTimerRef.current);
       draftTimerRef.current = setTimeout(() => {

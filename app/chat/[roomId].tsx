@@ -6,7 +6,7 @@ import * as ImagePicker from "expo-image-picker";
 import { useTranslation } from "react-i18next";
 import { KeyboardAvoidingView } from "@/src/lib/keyboard";
 import { useMessages } from "@/src/hooks/useMessages";
-import { useScrollManager, type ScrollFocusTarget } from "@/src/hooks/useScrollManager";
+import { sendFromLive, useScrollManager, type ScrollFocusTarget } from "@/src/hooks/useScrollManager";
 import { useRoomParticipants } from "@/src/hooks/useRoomParticipants";
 import { usePeerPresence } from "@/src/hooks/usePresence";
 import { messageService } from "@/src/services/messageService";
@@ -102,9 +102,9 @@ export default function ChatScreen() {
     hasMore,
     loadFailed,
     retryLoad,
-    sendMessage,
-    sendAlbum,
-    sendPoll,
+    sendMessage: sendText,
+    sendAlbum: sendImages,
+    sendPoll: sendPollMessage,
     toggleReaction,
     votePoll,
     loadMore,
@@ -131,6 +131,13 @@ export default function ChatScreen() {
     scrollToBottom,
     returnToPrevious,
   } = useScrollManager(roomId!, messages, focusTarget);
+
+  // Switch to live before inserting the optimistic bubble.
+  const { sendMessage, sendAlbum, sendPoll } = useMemo(() => ({
+    sendMessage: sendFromLive(sendText, inHistory, scrollToBottom),
+    sendAlbum: sendFromLive(sendImages, inHistory, scrollToBottom),
+    sendPoll: sendFromLive(sendPollMessage, inHistory, scrollToBottom),
+  }), [sendText, sendImages, sendPollMessage, inHistory, scrollToBottom]);
 
   // Single participants fetch: header + read receipts share it
   const { participants, otherProfile } = useRoomParticipants(roomId!);
@@ -188,18 +195,18 @@ export default function ChatScreen() {
   const livePresence = usePresenceStore((s) =>
     FEATURE_PUSH_PRESENCE && peerId ? s.byUser[peerId] : undefined
   );
-  const isPeerOnline = livePresence
-    ? livePresence.status === "online"
-    : peer?.is_online;
-  const peerLastSeenAt = livePresence
-    ? livePresence.lastActiveAt
-    : peer?.last_seen_at;
+  const isPeerOnline = !isDmBlocked && (livePresence?.status === "online" || peer?.is_online);
+  // last_seen_visibility is independent of online_visibility.
+  const peerLastSeenAt = peer?.last_seen_at;
 
   // Phase 10 §5: a search jump wants the window AROUND the target, not just the
   // newest page — warm it as soon as the deep-link params resolve. No-op when
   // FEATURE_INTELLIGENT_PREFETCH is off; cancelled with the room scope on leave.
   useEffect(() => {
-    if (roomId && at) prefetchService.warmSearchAround(roomId, at);
+    if (!roomId) return;
+    prefetchService.cancel(`room:${roomId}`);
+    if (at) prefetchService.warmSearchAround(roomId, at);
+    return () => prefetchService.cancelScope(`room:${roomId}`);
   }, [roomId, at]);
 
   const [selectedMessage, setSelectedMessage] = useState<MessageWithMeta | null>(null);

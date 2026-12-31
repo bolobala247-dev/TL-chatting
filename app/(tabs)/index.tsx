@@ -12,6 +12,7 @@ import { FlashList } from "@shopify/flash-list";
 import { useRooms } from "@/src/hooks/useRooms";
 import { useAuthStore } from "@/src/stores/authStore";
 import { cacheService } from "@/src/services/cacheService";
+import { prefetchService } from "@/src/services/prefetchService";
 import { syncService } from "@/src/services/syncService";
 import { useRoomStore } from "@/src/stores/roomStore";
 import { hapticImpact, hapticSelection } from "@/src/lib/haptics";
@@ -44,6 +45,7 @@ export default function ChatsScreen() {
     (roomId: string) => {
       // Share the mount's sync request instead of racing a full page
       // against a delta for the same conversation.
+      prefetchService.cancel(`room:${roomId}`);
       void syncService.syncNow({ room: roomId });
       router.push(`/chat/${roomId}` as any);
     },
@@ -168,6 +170,8 @@ export default function ChatsScreen() {
       ) : (
         <FlashList
           data={rooms}
+          onScroll={prefetchService.noteActivity}
+          scrollEventThrottle={64}
           renderItem={renderItem}
           keyExtractor={(item) => item.room_id}
           refreshControl={

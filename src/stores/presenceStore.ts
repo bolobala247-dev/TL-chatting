@@ -17,12 +17,10 @@ export interface PresenceMeta {
   user_id: string;
   device_id: string;
   state: "online" | "away";
-  last_active_at: string;
 }
 
 interface PeerPresence {
   status: Exclude<PresenceStatus, "offline">;
-  lastActiveAt: string | null;
 }
 
 interface PresenceState {
@@ -42,17 +40,13 @@ export const usePresenceStore = create<PresenceState>((set, get) => ({
   byUser: {},
 
   setFromMetas: (metas) => {
-    const byUser: Record<string, PeerPresence> = {};
+    const byUser: Record<string, PeerPresence> = Object.create(null);
     for (const m of metas) {
       const prev = byUser[m.user_id];
-      // Multi-device collapse: any online wins; last-seen = max last_active_at.
+      // A single online device is sufficient.
       const status =
         prev?.status === "online" || m.state === "online" ? "online" : "away";
-      const lastActiveAt =
-        prev?.lastActiveAt && prev.lastActiveAt > m.last_active_at
-          ? prev.lastActiveAt
-          : m.last_active_at;
-      byUser[m.user_id] = { status, lastActiveAt };
+      byUser[m.user_id] = { status };
     }
     set({ byUser });
   },

@@ -53,7 +53,8 @@ async function removeChatMediaObjects(paths: string[]): Promise<void> {
 export const messageService = {
   async getMessages(
     roomId: string,
-    cursor?: string
+    cursor?: string,
+    signal?: AbortSignal
   ): Promise<MessageWithMeta[]> {
     let query = supabase
       .from("messages")
@@ -66,6 +67,7 @@ export const messageService = {
       query = query.lt("created_at", cursor);
     }
 
+    if (signal) query = query.abortSignal(signal);
     const { data, error } = await query;
     if (error) throw error;
     return data ?? [];
