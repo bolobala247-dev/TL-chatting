@@ -97,6 +97,8 @@
     }
   },
   "actions": {
+    "more": "More",
+    "addReaction": "Add reaction",
     "pin": "Pin message",
     "unpin": "Unpin",
     "save": "Save message",
@@ -116,6 +118,7 @@
     "dateToday": "Today",
     "dateYesterday": "Yesterday",
     "editTitle": "Edit message",
+    "editExpired": "The time to edit this message has expired.",
     "editEmpty": "Message cannot be empty",
     "editFailed": "Couldn't edit the message",
     "deleteTitle": "Delete message",

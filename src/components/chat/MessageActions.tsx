@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import {
   Modal,
+  ScrollView,
   Pressable,
   Text,
   View,
@@ -9,7 +10,8 @@ import {
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import type { MessageWithMeta } from "@/src/types";
 import { useAuthStore } from "@/src/stores/authStore";
-import { QUICK_REACTIONS } from "@/src/lib/constants";
+import { useTranslation } from "react-i18next";
+import { QUICK_REACTIONS, EDIT_MESSAGE_WINDOW_MS } from "@/src/lib/constants";
 import { useThemeColors, elevationOverlay } from "@/src/theme";
 import { Icon, type IconName } from "@/src/components/ui/Icon";
 import { Emoji } from "@/src/components/ui/Emoji";
@@ -40,48 +42,52 @@ interface MessageActionsProps {
 interface MoreAction {
   label: string;
   icon: IconName;
+  run: () => void;
   destructive?: boolean;
 }
 
-const FUTURE_ACTIONS: MoreAction[] = [
-  {
-    label: "Dịch",
-    icon: { ios: "character.book.closed", android: "translate", web: "translate" },
-  },
-  {
-    label: "Tạo hình ảnh AI",
-    icon: { ios: "wand.and.stars", android: "auto_awesome", web: "auto_awesome" },
-  },
-];
+const EmojiPicker = lazy(() => import("./EmojiPicker"));
 
 export function MessageActions({
   message,
   visible,
   messageLayout,
-  isSaved: _isSaved,
+  isSaved,
   onClose,
   onReply,
   onPin,
-  onSave: _onSave,
-  onEdit: _onEdit,
+  onSave,
+  onEdit,
   onDelete,
   onReact,
-  onViewReceipts: _onViewReceipts,
+  onViewReceipts,
   onReport,
 }: MessageActionsProps) {
   const userId = useAuthStore((s) => s.user?.id);
   const colors = useThemeColors();
   const insets = useSafeAreaInsets();
   const { width: screenWidth, height: screenHeight } = useWindowDimensions();
-  const [showMore, setShowMore] = useState(false);
+  const { t } = useTranslation(["chat", "common"]);
+  const [panel, setPanel] = useState<"quick" | "more" | "emoji">("quick");
+  const [expired, setExpired] = useState(false);
+  const sentAt = message?.created_at ? Date.parse(message.created_at) : NaN;
+  const expiresAt = sentAt + EDIT_MESSAGE_WINDOW_MS;
+  const isMine = !!userId && message?.sender_id === userId;
 
   useEffect(() => {
-    if (!visible) setShowMore(false);
-  }, [visible]);
+    setPanel("quick");
+    setExpired(false);
+    if (!visible || !isMine || message?.type !== "text") return;
+    const remaining = expiresAt - Date.now();
+    if (remaining > 0 && remaining <= EDIT_MESSAGE_WINDOW_MS) {
+      const timer = setTimeout(() => setExpired(true), remaining);
+      return () => clearTimeout(timer);
+    }
+  }, [visible, message?.id, message?.type, isMine, expiresAt]);
 
-  if (!message) return null;
+  if (!visible || !message || message.deleted_at || message.outbox_status ||
+      message.id.startsWith("temp-") || message.type === "system") return null;
 
-  const isMine = message.sender_id === userId;
   const isPinned = !!message.pinned_at;
   const reactionBarWidth = Math.min(screenWidth - 32, 360);
   const reactionBarLeft = messageLayout
@@ -94,50 +100,46 @@ export function MessageActions({
     ? Math.max(insets.top + 12, messageLayout.y - 68)
     : Math.max(insets.top + 80, screenHeight * 0.35);
 
-  const handleMoreAction = (label: string) => {
-    if (label === "Ghim") {
-      onPin(message, !isPinned);
-      onClose();
-      return;
-    }
-    if (label === "Xóa" && isMine) {
-      onDelete(message);
-      onClose();
-      return;
-    }
-    if (label === "Báo cáo" && !isMine) {
-      onReport(message);
-      onClose();
-      return;
-    }
-    // These entries are placeholders for the next feature pass.
+  const react = (emoji: string) => {
+    onReact(message, emoji);
     onClose();
   };
-
   const moreActions: MoreAction[] = [
-    ...FUTURE_ACTIONS.slice(0, 1),
     {
-      label: "Xóa",
-      icon: { ios: "trash", android: "delete", web: "delete" },
-      destructive: true,
-    },
-    {
-      label: "Ghim",
+      label: t(isPinned ? "actions.unpin" : "actions.pin"),
       icon: isPinned
         ? { ios: "pin.slash", android: "keep_off", web: "keep_off" }
         : { ios: "pin", android: "keep", web: "keep" },
-    },
-    {
-      label: "Chuyển tiếp",
-      icon: { ios: "arrowshape.turn.up.right", android: "forward", web: "forward" },
-    },
-    ...FUTURE_ACTIONS.slice(1),
-    {
-      label: "Báo cáo",
-      icon: { ios: "flag", android: "flag", web: "flag" },
-      destructive: true,
+      run: () => onPin(message, !isPinned),
     },
   ];
+  if (isMine) {
+    const now = Date.now();
+    if (message.type === "text" && !expired && sentAt <= now && now < expiresAt) {
+      moreActions.push({
+        label: t("common:actions.edit"),
+        icon: { ios: "pencil", android: "edit", web: "edit" },
+        run: () => { if (Date.now() < expiresAt) onEdit(message); },
+      });
+    }
+    moreActions.push({
+      label: t("receipts.viewSeen"),
+      icon: { ios: "eye", android: "visibility", web: "visibility" },
+      run: () => onViewReceipts(message),
+    }, {
+      label: t("actions.recall"),
+      icon: { ios: "trash", android: "delete", web: "delete" },
+      destructive: true,
+      run: () => onDelete(message),
+    });
+  } else {
+    moreActions.push({
+      label: t("report.action"),
+      icon: { ios: "flag", android: "flag", web: "flag" },
+      destructive: true,
+      run: () => onReport(message),
+    });
+  }
 
   return (
     <Modal
@@ -146,29 +148,34 @@ export function MessageActions({
       animationType="fade"
       statusBarTranslucent
       navigationBarTranslucent
-      onRequestClose={() => (showMore ? setShowMore(false) : onClose())}
+      onRequestClose={() => (panel !== "quick" ? setPanel("quick") : onClose())}
     >
       <View className="flex-1">
         <Pressable
           className="absolute inset-0"
           style={{ backgroundColor: colors.scrim }}
           onPress={onClose}
-          accessibilityLabel="Đóng menu tin nhắn"
+          accessibilityLabel={t("common:actions.close")}
         />
 
-        {showMore ? (
-          <Pressable
+        {panel === "emoji" ? (
+          <View className="absolute inset-x-0 bottom-0 bg-surface" style={{ paddingBottom: insets.bottom }}>
+            <Suspense fallback={null}>
+              <EmojiPicker onPick={react} />
+            </Suspense>
+          </View>
+        ) : panel === "more" ? (
+          <View
             className="absolute self-center rounded-3xl border border-border bg-surface px-7 py-6"
-            style={[elevationOverlay, { top: "30%", width: "84%", maxWidth: 420 }]}
-            onPress={(event) => event.stopPropagation()}
+            style={[elevationOverlay, { top: "20%", maxHeight: "75%", width: "84%", maxWidth: 420 }]}
           >
-            <Text className="font-sans text-headline text-fg">Khác</Text>
-            <View className="mt-4">
+            <Text className="font-sans text-headline text-fg">{t("actions.more")}</Text>
+            <ScrollView className="mt-4">
               {moreActions.map((action) => (
                 <Pressable
                   key={action.label}
                   className="flex-row items-center gap-4 py-3 active:bg-pressed"
-                  onPress={() => handleMoreAction(action.label)}
+                  onPress={() => { action.run(); onClose(); }}
                   accessibilityRole="button"
                 >
                   <Icon
@@ -185,8 +192,8 @@ export function MessageActions({
                   </Text>
                 </Pressable>
               ))}
-            </View>
-          </Pressable>
+            </ScrollView>
+          </View>
         ) : (
           <>
             <View
@@ -208,10 +215,7 @@ export function MessageActions({
                     className={`flex-1 items-center justify-center rounded-full py-1 ${
                       reacted ? "bg-ink/10" : "active:bg-pressed"
                     }`}
-                    onPress={() => {
-                      onReact(message, emoji);
-                      onClose();
-                    }}
+                    onPress={() => react(emoji)}
                     accessibilityRole="button"
                     accessibilityLabel={emoji}
                   >
@@ -221,10 +225,9 @@ export function MessageActions({
               })}
               <Pressable
                 className="h-11 w-11 items-center justify-center rounded-full bg-ink/10"
-                // Placeholder for the full reaction picker.
-                onPress={() => undefined}
+                onPress={() => setPanel("emoji")}
                 accessibilityRole="button"
-                accessibilityLabel="Thêm cảm xúc"
+                accessibilityLabel={t("actions.addReaction")}
               >
                 <Icon
                   name={{ ios: "plus", android: "add", web: "add" }}
@@ -258,39 +261,27 @@ export function MessageActions({
                   tone="primary"
                   size="lg"
                 />
-                <Text className="font-sans text-body text-fg">Trả lời</Text>
+                <Text className="font-sans text-body text-fg">{t("common:actions.reply")}</Text>
               </Pressable>
               <Pressable
                 className="flex-1 items-center gap-2 py-1 active:bg-pressed"
-                onPress={onClose}
+                onPress={() => { onSave(message, !isSaved); onClose(); }}
                 accessibilityRole="button"
               >
                 <Icon
-                  name={{
-                    ios: "arrowshape.turn.up.right.fill",
-                    android: "forward",
-                    web: "forward",
-                  }}
+                  name={isSaved
+                    ? { ios: "bookmark.slash", android: "bookmark_remove", web: "bookmark_remove" }
+                    : { ios: "bookmark", android: "bookmark", web: "bookmark" }}
                   tone="primary"
                   size="lg"
                 />
-                <Text className="font-sans text-body text-fg">Chuyển tiếp</Text>
+                <Text className="text-center font-sans text-body text-fg">
+                  {t(isSaved ? "actions.unsave" : "actions.save")}
+                </Text>
               </Pressable>
               <Pressable
                 className="flex-1 items-center gap-2 py-1 active:bg-pressed"
-                onPress={onClose}
-                accessibilityRole="button"
-              >
-                <Icon
-                  name={{ ios: "clock.fill", android: "schedule", web: "schedule" }}
-                  tone="primary"
-                  size="lg"
-                />
-                <Text className="font-sans text-body text-fg">Đặt lời nhắc</Text>
-              </Pressable>
-              <Pressable
-                className="flex-1 items-center gap-2 py-1 active:bg-pressed"
-                onPress={() => setShowMore(true)}
+                onPress={() => setPanel("more")}
                 accessibilityRole="button"
               >
                 <Icon
@@ -298,7 +289,7 @@ export function MessageActions({
                   tone="primary"
                   size="lg"
                 />
-                <Text className="font-sans text-body text-fg">Khác</Text>
+                <Text className="font-sans text-body text-fg">{t("actions.more")}</Text>
               </Pressable>
             </View>
           </>

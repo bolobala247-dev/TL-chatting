@@ -92,6 +92,8 @@
     }
   },
   "actions": {
+    "more": "Khác",
+    "addReaction": "Thêm cảm xúc",
     "pin": "Ghim tin nhắn",
     "unpin": "Bỏ ghim",
     "save": "Lưu tin nhắn",
@@ -111,6 +113,7 @@
     "dateToday": "Hôm nay",
     "dateYesterday": "Hôm qua",
     "editTitle": "Chỉnh sửa tin nhắn",
+    "editExpired": "Đã hết thời gian chỉnh sửa tin nhắn.",
     "editEmpty": "Nội dung tin nhắn không được để trống",
     "editFailed": "Không thể chỉnh sửa tin nhắn",
     "deleteTitle": "Xoá tin nhắn",

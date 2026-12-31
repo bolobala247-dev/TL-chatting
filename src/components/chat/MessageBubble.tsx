@@ -40,6 +40,8 @@ import { AlbumGrid } from "./AlbumGrid";
 import { PollBubble } from "./PollBubble";
 
 interface MessageBubbleProps {
+  isFirstInGroup?: boolean;
+  isLastInGroup?: boolean;
   message: MessageWithMeta;
   /** Seen-by-all watermark (min other last_read_at) — drives the own-message receipt ticks. */
   seenWatermark?: string | null;
@@ -121,6 +123,8 @@ function ReplyContext({ replyToId, roomId }: { replyToId: string; roomId: string
 // FlashList re-renders cheap while reactions/votes/receipts update live
 export const MessageBubble = memo(function MessageBubble({
   message,
+  isFirstInGroup = true,
+  isLastInGroup = true,
   seenWatermark,
   showPollVoters,
   onLongPress,
@@ -240,14 +244,24 @@ export const MessageBubble = memo(function MessageBubble({
   }
 
   // Tablets: 80% of a large screen is too wide for comfortable reading
+  // Only the sender-facing corners join adjacent bubbles.
+  const topRadius = isFirstInGroup ? 16 : 5;
+  const bottomRadius = isLastInGroup ? 16 : 5;
+  const corners = isMine
+    ? { borderTopRightRadius: topRadius, borderBottomRightRadius: bottomRadius }
+    : { borderTopLeftRadius: topRadius, borderBottomLeftRadius: bottomRadius };
   const bubbleMaxWidth =
     Platform.OS !== "web" && screenWidth >= 768 ? BUBBLE_MAX_WIDTH : undefined;
 
   return (
     <Pressable
       ref={bubbleRef}
-      className={`my-0.5 max-w-[80%] px-3 ${isMine ? "self-end" : "self-start"}`}
-      style={bubbleMaxWidth != null ? { maxWidth: bubbleMaxWidth } : undefined}
+      className={`max-w-[80%] px-3 ${isMine ? "self-end" : "self-start"}`}
+      style={{
+        ...(bubbleMaxWidth != null && { maxWidth: bubbleMaxWidth }),
+        marginTop: isFirstInGroup ? 3 : 1,
+        marginBottom: isLastInGroup ? 3 : 1,
+      }}
       onLongPress={
         isDeleted || isPending || isFailed || message.id.startsWith("temp-")
           ? undefined
@@ -294,10 +308,11 @@ export const MessageBubble = memo(function MessageBubble({
       <GestureDetector gesture={replyPan}>
         <Animated.View style={bubbleDragStyle}>
       <View
+        style={corners}
         className={`rounded-2xl px-3.5 py-2.5 ${
           isMine
-            ? "rounded-br-md bg-ink"
-            : "rounded-bl-md bg-surface-secondary border border-border"
+            ? "bg-ink"
+            : "bg-surface-secondary border border-border"
         }`}
       >
         <Animated.View
@@ -311,6 +326,7 @@ export const MessageBubble = memo(function MessageBubble({
               right: 0,
               bottom: 0,
               borderRadius: 16,
+              ...corners,
               backgroundColor: colors.info,
             },
           ]}

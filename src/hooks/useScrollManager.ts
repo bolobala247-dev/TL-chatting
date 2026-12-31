@@ -26,6 +26,7 @@ import {
   isRestorable,
   useScrollAnchorStore,
 } from "@/src/stores/scrollAnchorStore";
+import type { MessageRow } from "@/src/lib/messageRows";
 import type { MessageWithMeta } from "@/src/types";
 
 // Phase 11: the scroll machinery (refs, handlers, candidate tracking) activates
@@ -140,7 +141,7 @@ export function useScrollManager(
   messages: MessageWithMeta[],
   focus: ScrollFocusTarget | null
 ) {
-  const listRef = useRef<FlashListRef<MessageWithMeta>>(null);
+  const listRef = useRef<FlashListRef<MessageRow>>(null);
   const [showPill, setShowPill] = useState(false);
 
   // Fresh reads for the stable callbacks below.
@@ -237,12 +238,12 @@ export function useScrollManager(
   );
 
   const onViewableItemsChanged = useCallback(
-    (info: { viewableItems: ViewToken<MessageWithMeta>[] }) => {
+    (info: { viewableItems: ViewToken<MessageRow>[] }) => {
       if (!SCROLL_ACTIVE) return;
       const items = info.viewableItems;
       if (items.length === 0) return;
       // Rendered data is chronological; the first viewable row is the topmost.
-      const top = items[0]?.item;
+      const top = items[0]?.item.message;
       if (!top || top.id.startsWith("temp-")) return;
       candidateRef.current = {
         messageId: top.id,

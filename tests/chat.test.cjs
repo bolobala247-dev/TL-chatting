@@ -9,9 +9,10 @@ const ts = require("typescript");
 const compiled = new Map();
 function load(file, mocks = {}) {
   if (!compiled.has(file)) {
-    const filename = `src/${file}.ts`;
+    const filename = `src/${file}${file.endsWith(".tsx") ? "" : ".ts"}`;
     const { outputText } = ts.transpileModule(readFileSync(filename, "utf8"), {
-      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+      fileName: filename,
+      compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
     });
     compiled.set(file, compileFunction(outputText, ["exports", "require"], { filename }));
   }
@@ -601,4 +602,99 @@ test("native NetInfo tolerates unknown reachability, refreshes on foreground and
   stop();
   assert.equal(emit, null);
   assert.equal(foreground, null);
+});
+
+test("chronological rows group adjacent senders through 120s, split at local midnight", () => {
+  const { buildMessageRows } = load("lib/messageRows");
+  const start = new Date(2026, 0, 1, 23, 56).getTime();
+  const message = (id, seconds, sender_id = "me") => Object.freeze({
+    id, type: "text", sender_id, created_at: new Date(start + seconds * 1000).toISOString(),
+  });
+  const input = Object.freeze([
+    message("other", 370, "peer"), message("late", 369), message("nextDay", 248),
+    message("last", 239), message("middle", 120), message("first", 0),
+  ]);
+  const rows = buildMessageRows(input);
+  assert.deepEqual(rows.map(r => [r.message.id, r.showDate, r.isFirstInGroup, r.isLastInGroup]), [
+    ["first", true, true, false],
+    ["middle", false, false, false],
+    ["last", false, false, true],
+    ["nextDay", true, true, true],
+    ["late", false, true, true],
+    ["other", false, true, true],
+  ]);
+  assert.equal(rows[0].message, input.at(-1));
+  for (const boundary of [{ type: "system" }, { deleted_at: "deleted" }, { created_at: null }]) {
+    const split = buildMessageRows([message("b", 20), { ...message("break", 10), ...boundary }, message("a", 0)]);
+    assert.ok(split.every(r => r.isFirstInGroup && r.isLastInGroup));
+  }
+});
+
+test("message menu routes reactions, saves and ownership actions, including expiry while open", t => {
+  const now = 1_800_000_000_000;
+  const clock = t.mock.method(Date, "now", () => now);
+  let panel = "quick";
+  const { MessageActions } = load("components/chat/MessageActions.tsx", {
+    react: {
+      lazy: () => "EmojiPicker", Suspense: "Suspense", useEffect() {},
+      useState: initial => initial === "quick" ? [panel, value => { panel = value; }] : [initial],
+    },
+    "react-native": {
+      View: "View", Pressable: "Pressable", Text: "Text", Modal: "Modal", ScrollView: "ScrollView",
+      useWindowDimensions: () => ({ width: 390, height: 844 }),
+    },
+    "react-native-safe-area-context": { useSafeAreaInsets: () => ({ top: 0, bottom: 0 }) },
+    "react-i18next": { useTranslation: () => ({ t: key => key }) },
+    "@/src/stores/authStore": { useAuthStore: select => select({ user: { id: "me" } }) },
+    "@/src/lib/constants": constants,
+    "@/src/components/ui/Icon": { Icon: "Icon" },
+    "@/src/components/ui/Emoji": { Emoji: "Emoji" },
+    "@/src/theme": { useThemeColors: () => ({}) },
+  });
+  const calls = [];
+  const props = {
+    visible: true, isSaved: false, onClose() {},
+    message: { id: "m", sender_id: "me", type: "text", created_at: new Date(now - 10).toISOString() },
+    onEdit: () => calls.push("edit"), onViewReceipts: () => calls.push("seen"),
+    onDelete: () => calls.push("recall"), onReport: () => calls.push("report"),
+    onSave: (_, save) => calls.push(save), onReact: (_, emoji) => calls.push(emoji),
+  };
+  function controls() {
+    const buttons = {};
+    function visit(node) {
+      if (Array.isArray(node)) return node.forEach(visit);
+      if (!node?.props) return;
+      const { children, accessibilityLabel, onPress, onPick } = node.props;
+      if (node.type === "EmojiPicker") buttons.pick = onPick;
+      if (onPress) buttons[accessibilityLabel ?? children.at(-1).props.children] = onPress;
+      visit(children);
+    }
+    visit(MessageActions(props));
+    return buttons;
+  }
+  controls()["actions.save"]();
+  props.isSaved = true;
+  controls()["actions.unsave"]();
+  controls()["actions.addReaction"]();
+  controls().pick("🌊");
+  panel = "quick";
+  controls()["actions.more"]();
+  const own = controls();
+  assert.equal(own["report.action"], undefined);
+  own["receipts.viewSeen"]();
+  own["actions.recall"]();
+  own["common:actions.edit"]();
+  clock.mock.mockImplementation(() => now + constants.EDIT_MESSAGE_WINDOW_MS);
+  own["common:actions.edit"]();
+  assert.equal(controls()["common:actions.edit"], undefined);
+  clock.mock.mockImplementation(() => now);
+  props.message.sender_id = "peer";
+  const peer = controls();
+  for (const key of ["actions.recall", "common:actions.edit", "receipts.viewSeen"]) {
+    assert.equal(peer[key], undefined);
+  }
+  peer["report.action"]();
+  assert.deepEqual(calls, [true, false, "🌊", "seen", "recall", "edit", "report"]);
+  props.message.outbox_status = "pending";
+  assert.deepEqual(controls(), {});
 });

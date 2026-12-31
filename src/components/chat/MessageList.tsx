@@ -13,7 +13,7 @@ import { FlashList, type FlashListRef, type ViewToken } from "@shopify/flash-lis
 import { MessageBubble, type MessageLayout } from "./MessageBubble";
 import { DateSeparator } from "./DateSeparator";
 import { useAuthStore } from "@/src/stores/authStore";
-import { isSameCalendarDay } from "@/src/lib/formatDate";
+import { buildMessageRows, type MessageRow } from "@/src/lib/messageRows";
 import { getSeenWatermark } from "@/src/lib/receipts";
 import { useThemeColors } from "@/src/theme";
 import type { MessageWithMeta, RoomParticipantWithProfile } from "@/src/types";
@@ -42,21 +42,19 @@ interface MessageListProps {
   onDiscardMessage?: (message: MessageWithMeta) => void;
   // --- Phase 9 scroll restoration (all optional; undefined ⇒ today's behavior) ---
   /** Imperative handle for scroll-to-index/end from the scroll manager. */
-  listRef?: React.Ref<FlashListRef<MessageWithMeta>>;
+  listRef?: React.Ref<FlashListRef<MessageRow>>;
   /** Rendered index to open at (restore / focus jump); undefined ⇒ bottom. */
   initialScrollIndex?: number;
   /** Scroll position sampler (drives the pill + durable anchor flush). */
   onScroll?: (e: NativeSyntheticEvent<NativeScrollEvent>) => void;
   /** Records the topmost visible message as the anchor candidate. */
   onViewableItemsChanged?: (info: {
-    viewableItems: ViewToken<MessageWithMeta>[];
+    viewableItems: ViewToken<MessageRow>[];
   }) => void;
   /** Viewability thresholds (stable identity required by FlashList). */
   viewabilityConfig?: ViewabilityConfig;
 }
 
-// Memoized: the chat screen re-renders on every composer keystroke; stable
-// props (store arrays + useCallback handlers) let the whole list skip those
 export const MessageList = memo(function MessageList({
   messages,
   loading,
@@ -84,12 +82,7 @@ export const MessageList = memo(function MessageList({
   const colors = useThemeColors();
   const userId = useAuthStore((s) => s.user?.id);
 
-  // Store keeps messages newest-first (legacy inverted-list order);
-  // FlashList v2 renders chat bottom-up from chronological data instead.
-  const orderedMessages = useMemo(
-    () => [...messages].reverse(),
-    [messages]
-  );
+  const rows = useMemo(() => buildMessageRows(messages), [messages]);
 
   // Collapse participant watermarks into one stable string so memoized
   // bubbles only re-render when a peer's read position actually moves
@@ -99,18 +92,15 @@ export const MessageList = memo(function MessageList({
   );
 
   const renderItem = useCallback(
-    ({ item, index }: { item: MessageWithMeta; index: number }) => {
-      const prev = index > 0 ? orderedMessages[index - 1] : null;
-      const showDate =
-        !!item.created_at &&
-        (!prev?.created_at ||
-          !isSameCalendarDay(prev.created_at, item.created_at));
-
+    ({ item }: { item: MessageRow }) => {
+      const { message, showDate, isFirstInGroup, isLastInGroup } = item;
       return (
         <>
-          {showDate ? <DateSeparator dateStr={item.created_at!} /> : null}
+          {showDate ? <DateSeparator dateStr={message.created_at!} /> : null}
           <MessageBubble
-            message={item}
+            message={message}
+            isFirstInGroup={isFirstInGroup}
+            isLastInGroup={isLastInGroup}
             seenWatermark={seenWatermark}
             showPollVoters={showPollVoters}
             onLongPress={onMessageLongPress}
@@ -127,7 +117,6 @@ export const MessageList = memo(function MessageList({
       );
     },
     [
-      orderedMessages,
       seenWatermark,
       showPollVoters,
       onMessageLongPress,
@@ -151,12 +140,12 @@ export const MessageList = memo(function MessageList({
     );
   }, [loading, messages.length, colors.fgTertiary]);
 
-  const keyExtractor = useCallback((item: MessageWithMeta) => item.id, []);
+  const keyExtractor = useCallback((item: MessageRow) => item.message.id, []);
 
   // Recycling pools per message type: a text bubble is never recycled into
   // an image/poll layout, avoiding expensive re-layout on scroll
   const getItemType = useCallback(
-    (item: MessageWithMeta) => item.type ?? "text",
+    (item: MessageRow) => item.message.type ?? "text",
     []
   );
 
@@ -186,7 +175,7 @@ export const MessageList = memo(function MessageList({
   return (
     <FlashList
       ref={listRef}
-      data={orderedMessages}
+      data={rows}
       renderItem={renderItem}
       keyExtractor={keyExtractor}
       getItemType={getItemType}

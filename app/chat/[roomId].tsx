@@ -2,63 +2,43 @@ import { useEffect, useState, useCallback, useRef, useMemo, lazy, Suspense } fro
 import { View, Text, TextInput, Pressable, InteractionManager } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import {
-  useReanimatedKeyboardAnimation,
-} from "react-native-keyboard-controller";
-import Animated, {
-  interpolate,
-  useAnimatedStyle,
-} from "react-native-reanimated";
 import * as ImagePicker from "expo-image-picker";
 import { useTranslation } from "react-i18next";
 import { KeyboardAvoidingView } from "@/src/lib/keyboard";
 import { useMessages } from "@/src/hooks/useMessages";
 import { useScrollManager, type ScrollFocusTarget } from "@/src/hooks/useScrollManager";
-import { useTypingIndicator } from "@/src/hooks/useTypingIndicator";
 import { useRoomParticipants } from "@/src/hooks/useRoomParticipants";
 import { usePeerPresence } from "@/src/hooks/usePresence";
 import { messageService } from "@/src/services/messageService";
 import { roomService } from "@/src/services/roomService";
 import { savedMessageService } from "@/src/services/savedMessageService";
-import { scheduledMessageService } from "@/src/services/scheduledMessageService";
 import { useAuthStore } from "@/src/stores/authStore";
 import { useChatStore } from "@/src/stores/chatStore";
 import { useRoomStore } from "@/src/stores/roomStore";
 import { useVoiceCallStore } from "@/src/stores/voiceCallStore";
 import { VOICE_CALL_SUPPORTED } from "@/src/lib/voiceCall";
-import { FEATURE_VIDEO_CALLS } from "@/src/lib/constants";
-import { draftKey, useDraftStore } from "@/src/stores/draftStore";
 import { usePrivacyStore } from "@/src/stores/privacyStore";
 import { usePresenceStore } from "@/src/stores/presenceStore";
 import { prefetchService } from "@/src/services/prefetchService";
 import { jumpBus } from "@/src/lib/jumpBus";
-import { DRAFT_SAVE_DEBOUNCE_MS, MAX_ALBUM_IMAGES, FEATURE_PUSH_PRESENCE } from "@/src/lib/constants";
+import { EDIT_MESSAGE_WINDOW_MS, MAX_ALBUM_IMAGES, FEATURE_PUSH_PRESENCE, FEATURE_VIDEO_CALLS } from "@/src/lib/constants";
 import { getAttachments } from "@/src/lib/messageMeta";
-import {
-  getMentionQuery,
-  insertMention,
-  extractMentions,
-} from "@/src/lib/mentions";
+import { ChatComposer, type ComposerHandle } from "@/src/components/chat/ChatComposer";
 import { ChatHeader } from "@/src/components/chat/ChatHeader";
 import { MessageList } from "@/src/components/chat/MessageList";
 import { NewMessagesPill } from "@/src/components/chat/NewMessagesPill";
 import { JumpReturnChip } from "@/src/components/chat/JumpReturnChip";
-import { MessageInput } from "@/src/components/chat/MessageInput";
-import { MentionAutocomplete } from "@/src/components/chat/MentionAutocomplete";
-import { TypingIndicator } from "@/src/components/chat/TypingIndicator";
 import { MessageActions } from "@/src/components/chat/MessageActions";
 import type { MessageLayout } from "@/src/components/chat/MessageBubble";
 import { ReactionsSheet } from "@/src/components/chat/ReactionBar";
-import { ReplyPreview } from "@/src/components/chat/ReplyPreview";
 import { PinnedBanner } from "@/src/components/chat/PinnedBanner";
 import { PollVotersSheet } from "@/src/components/chat/PollBubble";
-import { Icon } from "@/src/components/ui/Icon";
 import { Spinner } from "@/src/components/ui/LoadingSpinner";
 import { ConfirmDialog } from "@/src/components/ui/ConfirmDialog";
 import { Dialog } from "@/src/components/ui/Dialog";
 import { Button } from "@/src/components/ui/Button";
 import { FormMessage } from "@/src/components/ui/FormMessage";
-import type { Message, MessageWithMeta, MessageAttachment, MessageMention, ScheduledMessage, Room } from "@/src/types";
+import type { Message, MessageWithMeta, MessageAttachment, Room } from "@/src/types";
 
 // Lazy: sheets/modals below are chat-screen-only and closed at mount — on web
 // they split out of the route chunk, on native their evaluation is deferred
@@ -86,16 +66,6 @@ const PollComposer = lazy(() =>
 const PinnedMessagesSheet = lazy(() =>
   import("@/src/components/chat/PinnedMessagesSheet").then((m) => ({
     default: m.PinnedMessagesSheet,
-  }))
-);
-const ScheduleSheet = lazy(() =>
-  import("@/src/components/chat/ScheduleSheet").then((m) => ({
-    default: m.ScheduleSheet,
-  }))
-);
-const ScheduledMessagesSheet = lazy(() =>
-  import("@/src/components/chat/ScheduledMessagesSheet").then((m) => ({
-    default: m.ScheduledMessagesSheet,
   }))
 );
 const ContactInfoSheet = lazy(() =>
@@ -141,7 +111,7 @@ export default function ChatScreen() {
     retryMessage,
     discardMessage,
   } = useMessages(roomId!);
-  const { typingUsers, startTyping, stopTyping } = useTypingIndicator(roomId!);
+  const composerRef = useRef<ComposerHandle>(null);
 
   // Phase 9 §8: a search result opens the room focused on one message. Freeze
   // the target from the launch params so re-renders never re-trigger the jump.
@@ -230,19 +200,6 @@ export default function ChatScreen() {
     if (roomId && at) prefetchService.warmSearchAround(roomId, at);
   }, [roomId, at]);
 
-  // Composer text lives here so drafts can persist per room
-  const [inputText, setInputText] = useState("");
-  const inputTextRef = useRef("");
-  const key = user && roomId ? draftKey(user.id, roomId) : null;
-  const activeDraft = useRef<string | null>(null);
-  const failedText = useDraftStore((s) => key ? s.failed[key]?.[0] : undefined);
-  const draftTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
-
-  const updateInputText = useCallback((text: string) => {
-    inputTextRef.current = text;
-    setInputText(text);
-  }, []);
-
   const [selectedMessage, setSelectedMessage] = useState<MessageWithMeta | null>(null);
   const [selectedMessageLayout, setSelectedMessageLayout] =
     useState<MessageLayout | null>(null);
@@ -256,11 +213,7 @@ export default function ChatScreen() {
     images: MessageAttachment[];
     index: number;
   } | null>(null);
-  const [replyTo, setReplyTo] = useState<Message | null>(null);
   const [chatError, setChatError] = useState("");
-  // Users picked from the @ autocomplete; pruned against the text on send
-  const [trackedMentions, setTrackedMentions] = useState<MessageMention[]>([]);
-  const mentionQuery = getMentionQuery(inputText);
   const [showContactInfo, setShowContactInfo] = useState(false);
   const [showGroupInfo, setShowGroupInfo] = useState(false);
   // Report target: DM peer (from contact sheet) or a message sender
@@ -277,53 +230,7 @@ export default function ChatScreen() {
   const [pinnedMessages, setPinnedMessages] = useState<Message[]>([]);
   const [showPinnedSheet, setShowPinnedSheet] = useState(false);
   const [savedIds, setSavedIds] = useState<Set<string>>(new Set());
-  const [scheduled, setScheduled] = useState<ScheduledMessage[]>([]);
-  const [showScheduledList, setShowScheduledList] = useState(false);
-  // Draft captured on long-press send; non-null while the schedule sheet is open
-  const [scheduleDraft, setScheduleDraft] = useState<string | null>(null);
-
-  // Collapse the bottom safe-area padding in sync with the keyboard so the
-  // composer sits flush above it (no double gap, no jump) — runs on UI thread
-  const { progress } = useReanimatedKeyboardAnimation();
-  const composerInsetStyle = useAnimatedStyle(
-    () => ({
-      paddingBottom: interpolate(progress.value, [0, 1], [insets.bottom, 0]),
-    }),
-    [insets.bottom]
-  );
-
-  // Seed the composer from this account's draft. A late send failure from
-  // another room must never replace what the user is currently typing.
-  useEffect(() => {
-    activeDraft.current = key;
-    const readDraft = () => key ? useDraftStore.getState().drafts[key]?.text ?? "" : "";
-    updateInputText(readDraft());
-    const unsubscribe = useDraftStore.persist.onFinishHydration(() => {
-      if (!inputTextRef.current) updateInputText(readDraft());
-    });
-    setReplyTo(null);
-    setTrackedMentions([]);
-    setChatError("");
-    return () => {
-      unsubscribe();
-      activeDraft.current = null;
-      clearTimeout(draftTimerRef.current);
-      if (key) useDraftStore.getState().setDraft(key, inputTextRef.current);
-    };
-  }, [key, updateInputText]);
-
-  const handleChangeText = useCallback(
-    (text: string) => {
-      updateInputText(text);
-      clearTimeout(draftTimerRef.current);
-      draftTimerRef.current = setTimeout(() => {
-        if (key) useDraftStore.getState().setDraft(key, inputTextRef.current);
-      }, DRAFT_SAVE_DEBOUNCE_MS);
-    },
-    [key, updateInputText]
-  );
-
-  // Feature data: pinned list, saved bookmarks, pending scheduled sends.
+  // Feature data: pinned list, saved bookmarks.
   // Deferred past the navigation transition (InteractionManager) — none of it
   // is needed for first paint, so the message list becomes interactive first.
   useEffect(() => {
@@ -338,10 +245,6 @@ export default function ChatScreen() {
         .getSavedIdsForRoom(roomId)
         .then(setSavedIds)
         .catch((err) => console.error("[ChatScreen] load saved ids", err));
-      scheduledMessageService
-        .getPendingForRoom(roomId)
-        .then(setScheduled)
-        .catch((err) => console.error("[ChatScreen] load scheduled", err));
     });
     return () => task.cancel();
   }, [roomId, user]);
@@ -420,7 +323,7 @@ export default function ChatScreen() {
   );
 
   const handleReply = useCallback((message: Message) => {
-    setReplyTo(message);
+    composerRef.current?.reply(message);
   }, []);
 
   // Phase 11 §2: jump from the pinned sheet to a message in the conversation
@@ -438,16 +341,6 @@ export default function ChatScreen() {
     [roomId]
   );
 
-  const handleSelectMention = useCallback(
-    (mention: MessageMention) => {
-      updateInputText(insertMention(inputTextRef.current, mention.username));
-      setTrackedMentions((prev) =>
-        prev.some((m) => m.id === mention.id) ? prev : [...prev, mention]
-      );
-    },
-    [updateInputText]
-  );
-
   const handleEdit = useCallback((message: Message) => {
     setEditingMessage(message);
     setEditContent(message.content || "");
@@ -457,6 +350,13 @@ export default function ChatScreen() {
   const confirmEdit = async () => {
     if (!editingMessage || !editContent.trim()) {
       setEditError(t("message.editEmpty"));
+      return;
+    }
+
+    const sentAt = editingMessage.created_at ? Date.parse(editingMessage.created_at) : NaN;
+    const age = Date.now() - sentAt;
+    if (!(age >= 0 && age < EDIT_MESSAGE_WINDOW_MS)) {
+      setEditError(t("message.editExpired"));
       return;
     }
 
@@ -543,101 +443,6 @@ export default function ChatScreen() {
     },
     [user, t]
   );
-
-  const handleLongPressSend = useCallback(
-    (content: string) => {
-      setScheduleDraft(content);
-      updateInputText("");
-    },
-    [updateInputText]
-  );
-
-  const handleSchedulePick = useCallback(
-    async (date: Date) => {
-      if (!user || !roomId || !scheduleDraft) return;
-
-      const draft = scheduleDraft;
-      setScheduleDraft(null);
-
-      try {
-        const created = await scheduledMessageService.schedule(
-          roomId,
-          user.id,
-          draft,
-          date,
-          replyTo?.id
-        );
-        setScheduled((prev) =>
-          [...prev, created].sort((a, b) =>
-            a.scheduled_at.localeCompare(b.scheduled_at)
-          )
-        );
-        setReplyTo(null);
-      } catch (err: unknown) {
-        console.error("[ChatScreen] schedule message", err);
-        updateInputText(draft);
-        setChatError(t("schedule.failed"));
-      }
-    },
-    [user, roomId, scheduleDraft, replyTo, updateInputText, t]
-  );
-
-  const handleScheduleClose = useCallback(() => {
-    // Dismissed without picking — hand the draft back to the composer
-    if (scheduleDraft) updateInputText(scheduleDraft);
-    setScheduleDraft(null);
-  }, [scheduleDraft, updateInputText]);
-
-  const handleCancelScheduled = useCallback(
-    async (item: ScheduledMessage) => {
-      try {
-        await scheduledMessageService.cancel(item.id);
-        setScheduled((prev) => prev.filter((s) => s.id !== item.id));
-      } catch (err: unknown) {
-        console.error("[ChatScreen] cancel scheduled", err);
-        setChatError(t("schedule.cancelFailed"));
-      }
-    },
-    [t]
-  );
-
-  const handleSend = useCallback(
-    async (content: string) => {
-      if (!key || !content.trim() || !inputTextRef.current.trim()) return;
-      const mentions = extractMentions(content, trackedMentions);
-      setChatError("");
-      setTrackedMentions([]);
-      setReplyTo(null);
-      updateInputText("");
-      clearTimeout(draftTimerRef.current);
-      useDraftStore.getState().clearDraft(key);
-
-      try {
-        await sendMessage(content, mentions, replyTo?.id);
-      } catch {
-        const drafts = useDraftStore.getState();
-        if (activeDraft.current !== key || inputTextRef.current) {
-          drafts.rememberFailed(key, content);
-          return;
-        }
-        updateInputText(content);
-        drafts.setDraft(key, content);
-        setTrackedMentions(mentions);
-        setReplyTo((current) => current ?? replyTo);
-        setChatError(t("message.sendFailed"));
-      }
-    },
-    [key, replyTo, sendMessage, updateInputText, trackedMentions, t]
-  );
-
-  const restoreFailed = () => {
-    if (!key || inputTextRef.current) return;
-    const drafts = useDraftStore.getState();
-    const text = drafts.takeFailed(key);
-    if (!text) return;
-    updateInputText(text);
-    drafts.setDraft(key, text);
-  };
 
   // "+" opens the attachment sheet; the picker/composer follow from there
   const handleAttach = useCallback(() => {
@@ -791,87 +596,18 @@ export default function ChatScreen() {
         <JumpReturnChip roomId={roomId!} onPress={returnToPrevious} />
       </View>
 
-      <Animated.View style={composerInsetStyle}>
-        <TypingIndicator typingUsers={typingUsers} />
-        {chatError ? (
-          <View className="border-t border-divider bg-danger-bg px-4 py-2">
-            <FormMessage>{chatError}</FormMessage>
-          </View>
-        ) : null}
-        {failedText && (
-          <Pressable
-            onPress={restoreFailed}
-            disabled={!!inputText}
-            accessibilityRole="button"
-            className="border-t border-divider bg-danger-bg px-4 py-2"
-          >
-            <FormMessage>
-              {inputText ? t("message.failedPending") : t("message.restoreFailed")}
-            </FormMessage>
-            <Text numberOfLines={1} className="font-sans text-caption text-fg">
-              {failedText}
-            </Text>
-          </Pressable>
-        )}
-        {scheduled.length > 0 && (
-          <Pressable
-            className="flex-row items-center gap-2 border-t border-divider bg-surface px-4 py-2 active:bg-pressed"
-            onPress={() => setShowScheduledList(true)}
-            accessibilityRole="button"
-            accessibilityLabel={t("schedule.listTitle")}
-          >
-            <Icon
-              name={{ ios: "clock", android: "schedule", web: "schedule" }}
-              tone="secondary"
-              size="sm"
-            />
-            <Text className="font-sans text-caption text-fg-secondary">
-              {t("schedule.pending", { count: scheduled.length })}
-            </Text>
-          </Pressable>
-        )}
-        {replyTo && (
-          <ReplyPreview
-            message={replyTo}
-            onDismiss={() => setReplyTo(null)}
-          />
-        )}
-        {mentionQuery !== null && !isDmBlocked && (
-          <MentionAutocomplete
-            participants={participants}
-            query={mentionQuery}
-            excludeUserId={user?.id}
-            onSelect={handleSelectMention}
-          />
-        )}
-        {isDmBlocked ? (
-          // Blocked DM: composer is replaced — RLS also rejects sends server-side
-          <View className="flex-row items-center justify-between border-t border-divider bg-surface px-4 py-3">
-            <Text className="flex-1 font-sans text-caption text-fg-secondary">
-              {t("block.blockedBanner")}
-            </Text>
-            <Pressable
-              onPress={handleUnblockPeer}
-              className="rounded-full border border-border px-3 py-1.5 active:bg-pressed"
-              accessibilityRole="button"
-            >
-              <Text className="font-sans-medium text-caption text-fg">
-                {t("block.unblock")}
-              </Text>
-            </Pressable>
-          </View>
-        ) : (
-          <MessageInput
-            value={inputText}
-            onChangeText={handleChangeText}
-            onSend={handleSend}
-            onAttach={handleAttach}
-            onLongPressSend={handleLongPressSend}
-            onTypingStart={startTyping}
-            onTypingStop={stopTyping}
-          />
-        )}
-      </Animated.View>
+      <ChatComposer
+        key={`${user?.id}:${roomId}`}
+        ref={composerRef}
+        roomId={roomId}
+        participants={participants}
+        isDmBlocked={isDmBlocked}
+        sendMessage={sendMessage}
+        chatError={chatError}
+        setChatError={setChatError}
+        onAttach={handleAttach}
+        onUnblock={handleUnblockPeer}
+      />
 
       <MessageActions
         message={selectedMessage}
@@ -970,18 +706,6 @@ export default function ChatScreen() {
           onJump={handleJumpToMessage}
         />
 
-        <ScheduleSheet
-          visible={scheduleDraft !== null}
-          onClose={handleScheduleClose}
-          onPick={handleSchedulePick}
-        />
-
-        <ScheduledMessagesSheet
-          visible={showScheduledList}
-          scheduledMessages={scheduled}
-          onClose={() => setShowScheduledList(false)}
-          onCancel={handleCancelScheduled}
-        />
       </Suspense>
 
       <ConfirmDialog
